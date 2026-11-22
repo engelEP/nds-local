@@ -15,6 +15,7 @@ import socket
 import threading
 
 from server.db.repository import PlayerStore, Profile
+from server.games import profile_nick
 from server.services.account.sessions import SessionStore
 
 LOGGER = logging.getLogger(__name__)
@@ -120,10 +121,12 @@ class PresenceServer(threading.Thread):
         port: int,
         sessions: SessionStore,
         players: PlayerStore | None = None,
+        friend_games: frozenset[str] | None = None,
     ) -> None:
         super().__init__(name="presence", daemon=True)
         self._sessions = sessions
         self._players = players
+        self._friend_games = friend_games or frozenset()
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._socket.bind((host, port))
@@ -150,7 +153,7 @@ class PresenceServer(threading.Thread):
                 return
             worker = threading.Thread(
                 target=_serve_client,
-                args=(conn, peer[0], self._sessions, self._players),
+                args=(conn, peer[0], self._sessions, self._players, self._friend_games),
                 name="presence-client",
                 daemon=True,
             )
@@ -162,6 +165,7 @@ def _serve_client(
     peer: str,
     sessions: SessionStore,
     players: PlayerStore | None,
+    friend_games: frozenset[str],
 ) -> None:
     challenge = "".join(secrets.choice(_CHALLENGE_ALPHABET) for _ in range(10))
     profile: dict[str, str] = {}
@@ -183,7 +187,9 @@ def _serve_client(
                 return
             messages, pending = parse_messages(pending)
             for message in messages:
-                if not _handle(conn, peer, sessions, players, challenge, profile, message):
+                if not _handle(
+                    conn, peer, sessions, players, friend_games, challenge, profile, message
+                ):
                     return
     except TimeoutError:
         LOGGER.debug("Presence closed %s: idle", peer)
@@ -202,6 +208,7 @@ def _handle(
     peer: str,
     sessions: SessionStore,
     players: PlayerStore | None,
+    friend_games: frozenset[str],
     challenge: str,
     profile: dict[str, str],
     message: dict[str, str],
@@ -209,7 +216,9 @@ def _handle(
     command = message.get("__cmd__", "")
     match command:
         case "login":
-            return _login(conn, peer, sessions, players, challenge, profile, message)
+            return _login(
+                conn, peer, sessions, players, friend_games, challenge, profile, message
+            )
         case "ka":
             conn.sendall(gamespy_message("ka", "", []))
             return True
@@ -301,10 +310,14 @@ def _add_buddy(
     if players is None or not owner.isdigit() or not friend.isdigit() or friend == owner:
         LOGGER.debug("Presence addbuddy ignored owner=%s friend=%s", owner, friend or "?")
         return
-    players.add_buddy(owner, friend)
-    LOGGER.debug("Presence addbuddy %s -> %s", owner, friend)
+    accepted = players.add_buddy(owner, friend)
+    if accepted:
+        LOGGER.debug("Presence addbuddy %s -> %s", owner, friend)
+    else:
+        LOGGER.debug("Presence addbuddy refused owner=%s friend=%s", owner, friend)
     friends = _send_buddy_list(conn, players, owner)
-    _announce_buddies(conn, friends)
+    if accepted:
+        _announce_buddies(conn, friends)
 
 
 def _remove_buddy(
@@ -337,6 +350,7 @@ def _login(
     peer: str,
     sessions: SessionStore,
     players: PlayerStore | None,
+    friend_games: frozenset[str],
     challenge: str,
     profile: dict[str, str],
     message: dict[str, str],
@@ -371,7 +385,7 @@ def _login(
         record.gamecd,
         message.get("profileid", ""),
     )
-    uniquenick = f"fe{profileid}"
+    uniquenick = _profile_nick(players, record.userid, record.gamecd, profileid)
     profile.clear()
     profile.update(
         {
@@ -382,25 +396,37 @@ def _login(
         }
     )
     sesskey = str(secrets.randbelow(900000000) + 100000000)
-    # The console reads the friend list before it accepts the login reply.
-    # Authorization is a later message: sending it first makes SDK 3 drop the session.
-    friends = _send_buddy_list(conn, players, profileid)
-    conn.sendall(
-        gamespy_message(
-            "lc",
-            "2",
-            [
-                ("sesskey", sesskey),
-                ("proof", proof),
-                ("userid", record.userid),
-                ("profileid", profileid),
-                ("uniquenick", uniquenick),
-                ("lt", secrets.token_hex(8)),
-                ("id", message.get("id", "1")),
-            ],
-        )
+    # A friend list is sent only for a game that declared one. SDK 3 reads
+    # that list before it accepts the login reply. An older game reads \\lc\\2
+    # first and stores userid in 31 bits, so the account number cannot go in
+    # that field. Authorization stays after login: sending it first makes SDK 3
+    # drop the session.
+    sdk3 = message.get("sdkrevision") == "3"
+    friends_enabled = message.get("gamename", "") in friend_games
+    login = gamespy_message(
+        "lc",
+        "2",
+        [
+            ("sesskey", sesskey),
+            ("proof", proof),
+            ("userid", record.userid if sdk3 else profileid),
+            ("profileid", profileid),
+            ("uniquenick", uniquenick),
+            ("lt", secrets.token_hex(8)),
+            ("id", message.get("id", "1")),
+        ],
     )
-    _announce_buddies(conn, friends)
+    friends: list[str] = []
+    if friends_enabled and sdk3:
+        friends = _send_buddy_list(conn, players, profileid)
+        conn.sendall(login)
+    elif friends_enabled:
+        conn.sendall(login)
+        friends = _send_buddy_list(conn, players, profileid)
+    else:
+        conn.sendall(login)
+    if friends_enabled:
+        _announce_buddies(conn, friends)
     LOGGER.info(
         "Presence login game=%s sdk=%s",
         message.get("gamename", record.gamecd or "?"),
@@ -408,6 +434,15 @@ def _login(
     )
     LOGGER.debug("Presence login %s userid=%s profile=%s", peer, record.userid, profileid)
     return True
+
+
+def _profile_nick(players: PlayerStore | None, userid: str, gamecd: str, profileid: str) -> str:
+    """The nick stored for this game, or the one its package assigns."""
+    if players is not None:
+        stored = players.profile_for(userid, gamecd)
+        if stored is not None:
+            return stored.uniquenick
+    return profile_nick(gamecd, profileid)
 
 
 def _assign_profile_id(
@@ -454,12 +489,15 @@ def _profile(
     message: dict[str, str],
 ) -> None:
     profile = _profile_source(profile, players, message)
-    uniquenick = profile.get("uniquenick", "fe1")
+    uniquenick = profile.get("uniquenick", "")
+    email = profile.get("email", "")
+    if not email and uniquenick:
+        email = f"{uniquenick}@nds"
     fields = [
         ("profileid", message.get("profileid", profile.get("profileid", "1"))),
         ("nick", profile.get("nick", uniquenick)),
         ("userid", profile.get("userid", "1")),
-        ("email", profile.get("email", f"{uniquenick}@nds")),
+        ("email", email),
         ("sig", secrets.token_hex(16)),
         ("uniquenick", uniquenick),
         ("pid", profile.get("pid", "11")),
@@ -490,7 +528,7 @@ def _profile_source(
         return profile
     stored = players.profile_by_id(requested)
     if stored is None:
-        return {"profileid": requested, "userid": "", "uniquenick": f"fe{requested}"}
+        return {"profileid": requested, "userid": "", "uniquenick": ""}
     return _stored_profile(stored)
 
 
@@ -499,7 +537,7 @@ def _stored_profile(stored: Profile) -> dict[str, str]:
         "profileid": stored.profileid,
         "userid": stored.userid,
         "nick": stored.nick,
-        "uniquenick": stored.uniquenick or f"fe{stored.profileid}",
+        "uniquenick": stored.uniquenick,
         "email": stored.email,
         "firstname": stored.firstname,
         "lastname": stored.lastname,

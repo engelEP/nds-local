@@ -169,7 +169,7 @@ class PlayerStore:
                         profileid=chosen,
                         userid=uid,
                         gamecd=game,
-                        uniquenick=_key(f"fe{chosen}", limit=32),
+                        uniquenick=_assigned_nick(game, chosen),
                         lastname="",
                         firstname="",
                         nick="",
@@ -182,9 +182,9 @@ class PlayerStore:
                 old = int(current.profileid)
                 values: dict[str, object] = {"profileid": chosen, "updated_at": now}
                 if old != chosen:
-                    if current.uniquenick in ("", f"fe{old}"):
-                        values["uniquenick"] = _key(f"fe{chosen}", limit=32)
                     _retarget_buddies(session, old, chosen)
+                if _nick_is_generated(game, old, current.uniquenick):
+                    values["uniquenick"] = _assigned_nick(game, chosen)
                 session.execute(
                     update(ProfileRow)
                     .where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
@@ -306,12 +306,17 @@ class PlayerStore:
 
         return self._commit(run)
 
-    def add_buddy(self, owner: str, friend: str) -> None:
-        """Remember that one profile lists another as a friend."""
-        if not owner.isdigit() or not friend.isdigit() or owner == friend:
-            return
+    def add_buddy(self, owner: str, friend: str) -> bool:
+        """Remember that one profile lists another as a friend.
 
-        def run(session: Session) -> None:
+        A friend whose profile already belongs to another game is refused.
+        """
+        if not owner.isdigit() or not friend.isdigit() or owner == friend:
+            return False
+
+        def run(session: Session) -> bool:
+            if _other_game(session, int(owner), int(friend)):
+                return False
             statement = _dialect_insert(session)(Buddy).values(
                 owner_profileid=int(owner),
                 friend_profileid=int(friend),
@@ -321,8 +326,9 @@ class PlayerStore:
                     index_elements=["owner_profileid", "friend_profileid"]
                 )
             )
+            return True
 
-        self._commit(run)
+        return self._commit(run)
 
     def remove_buddy(self, owner: str, friend: str) -> None:
         if not owner.isdigit() or not friend.isdigit():
@@ -340,12 +346,17 @@ class PlayerStore:
             return []
 
         def run(session: Session) -> list[str]:
+            owner_id = int(owner)
             rows = session.scalars(
                 select(Buddy.friend_profileid)
-                .where(Buddy.owner_profileid == int(owner))
+                .where(Buddy.owner_profileid == owner_id)
                 .order_by(Buddy.friend_profileid)
             )
-            return [str(friend) for friend in rows]
+            return [
+                str(friend)
+                for friend in rows
+                if not _other_game(session, owner_id, int(friend))
+            ]
 
         return self._commit(run)
 
@@ -353,6 +364,31 @@ class PlayerStore:
         with self._lock:
             with self._sessions.begin() as session:
                 return work(session)
+
+
+def _other_game(session: Session, owner: int, friend: int) -> bool:
+    """True when both profiles exist and they belong to different games."""
+    owner_row = session.get(ProfileRow, owner)
+    friend_row = session.get(ProfileRow, friend)
+    return (
+        owner_row is not None
+        and friend_row is not None
+        and owner_row.gamecd != friend_row.gamecd
+    )
+
+
+def _assigned_nick(gamecd: str, profileid: int) -> str:
+    """The nick this game gives its profile. Empty when the game does not assign one."""
+    from server.games import profile_nick
+
+    return _key(profile_nick(gamecd, str(profileid)), limit=32)
+
+
+def _nick_is_generated(gamecd: str, profileid: int, current: str) -> bool:
+    """True when the stored nick is blank or still a nick generated for a game."""
+    from server.games import generated_nick
+
+    return generated_nick(gamecd, str(profileid), current)
 
 
 def _ensure_account(session: Session, userid: int, now: int) -> None:

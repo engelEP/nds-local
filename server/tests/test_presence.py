@@ -69,7 +69,7 @@ class HandshakeTests(unittest.TestCase):
                 + fields["token"]
                 + "\\response\\"
                 + response
-                + "\\profileid\\42\\gamename\\fireemblemds\\id\\1\\final\\"
+                + "\\profileid\\42\\gamename\\fireemblemds\\sdkrevision\\3\\id\\1\\final\\"
             )
             sock.sendall(login.encode("ascii"))
             replies = _read_until(sock, "lc")
@@ -172,7 +172,9 @@ class HandshakeTests(unittest.TestCase):
             players.remember_profile("4", "YFEP", "42")
             sessions = SessionStore(players)
             nas = NasService(sessions, "dls1.nintendowifi.net")
-            server = PresenceServer("127.0.0.1", 0, sessions, players)
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
             server.start()
             try:
                 added = _exchange_all(
@@ -199,6 +201,7 @@ class HandshakeTests(unittest.TestCase):
         listed = [item for item in replies if item["__cmd__"] == "bdy"]
         self.assertEqual(listed[-1]["__cmd_val__"], "1")
         self.assertEqual(listed[-1]["list"], "900000001")
+        friends_at = next(index for index, item in enumerate(replies) if item["__cmd__"] == "bdy")
         login_at = next(
             index
             for index, item in enumerate(replies)
@@ -209,7 +212,70 @@ class HandshakeTests(unittest.TestCase):
             for index, item in enumerate(replies)
             if item["__cmd__"] == "bm" and item["__cmd_val__"] == "1"
         )
+        self.assertLess(friends_at, login_at)
         self.assertLess(login_at, authorized_at)
+
+    def test_an_older_sdk_gets_login_before_the_friend_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
+            server.start()
+            try:
+                replies = _login_replies(
+                    nas,
+                    server.address,
+                    "3000000000",
+                    "YFEP",
+                    "42",
+                    until="bdy",
+                    sdk="",
+                    gamename="fireemblemds",
+                )
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual(replies[0]["__cmd__"], "lc")
+        self.assertEqual(replies[0]["__cmd_val__"], "2")
+        self.assertEqual(replies[0]["userid"], "42")
+        self.assertEqual(replies[0]["profileid"], "42")
+        friends_at = next(index for index, item in enumerate(replies) if item["__cmd__"] == "bdy")
+        self.assertGreater(friends_at, 0)
+
+    def test_a_game_without_friends_gets_only_the_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
+            server.start()
+            try:
+                replies = _login_replies(
+                    nas,
+                    server.address,
+                    "3000000000",
+                    "ACBP",
+                    "42",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    trail=True,
+                )
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual([item["__cmd__"] for item in replies], ["lc"])
+        self.assertEqual(replies[0]["__cmd_val__"], "2")
+        self.assertEqual(replies[0]["userid"], "42")
+        self.assertEqual(replies[0]["profileid"], "42")
+        self.assertEqual(replies[0]["uniquenick"], "")
 
     def test_keepalive_is_answered(self) -> None:
         with socket.create_connection(self.address, timeout=2) as sock:
@@ -242,6 +308,9 @@ def _login_replies(
     gamecd: str,
     profileid: str,
     until: str = "lc",
+    sdk: str = "3",
+    gamename: str = "fireemblemds",
+    trail: bool = False,
 ) -> list[dict[str, str]]:
     _status, body = nas.handle("/ac", {"action": "login", "userid": userid, "gamecd": gamecd})
     fields = parse_form(body)
@@ -250,16 +319,23 @@ def _login_replies(
         challenge = _read_message(sock)["challenge"]
         response = generate_response(challenge, fields["challenge"], "CLIENTCHAL", fields["token"])
         requested = f"\\profileid\\{profileid}" if profileid else ""
+        revision = f"\\sdkrevision\\{sdk}" if sdk else ""
         login = (
             "\\login\\\\challenge\\CLIENTCHAL\\authtoken\\"
             + fields["token"]
             + "\\response\\"
             + response
             + requested
-            + "\\gamename\\fireemblemds\\sdkrevision\\3\\id\\1\\final\\"
+            + "\\gamename\\"
+            + gamename
+            + revision
+            + "\\id\\1\\final\\"
         )
         sock.sendall(login.encode("ascii"))
-        return _read_until(sock, until)
+        found = _read_until(sock, until)
+        if trail:
+            found.extend(_read_rest(sock))
+        return found
 
 
 def _login(
@@ -281,7 +357,11 @@ def _exchange(
     follow: bytes,
     command: str,
 ) -> dict[str, str]:
-    return _exchange_all(nas, address, userid, gamecd, profileid, follow, command)[-1]
+    found = _exchange_all(nas, address, userid, gamecd, profileid, follow, command)
+    for item in reversed(found):
+        if item["__cmd__"] == command:
+            return item
+    raise AssertionError(found)
 
 
 def _exchange_all(
@@ -325,6 +405,24 @@ def _read_until(sock: socket.socket, command: str) -> list[dict[str, str]]:
         if any(item["__cmd__"] == command for item in found):
             return found
     raise AssertionError(found)
+
+
+def _read_rest(sock: socket.socket) -> list[dict[str, str]]:
+    """Messages that arrive after the one the test was waiting for."""
+    found: list[dict[str, str]] = []
+    pending = ""
+    sock.settimeout(0.2)
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            pending += chunk.decode("ascii")
+            messages, pending = parse_messages(pending)
+            found.extend(messages)
+    except TimeoutError:
+        return found
+    return found
 
 
 class AvailableTests(unittest.TestCase):

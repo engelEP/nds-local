@@ -127,6 +127,38 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(inbound, ["99"])
         self.assertEqual(left, [])
 
+    def test_a_friend_from_another_game_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "42")
+                store.remember_profile("4", "ACBP", "77")
+                store.remember_profile("5", "YFEP", "7")
+                refused = store.add_buddy("42", "77")
+                store.add_buddy("42", "7")
+                store.add_buddy("42", "900000001")
+                friends = store.list_buddies("42")
+            finally:
+                store.close()
+        self.assertFalse(refused)
+        self.assertEqual(friends, ["7", "900000001"])
+
+    def test_a_profile_keeps_only_its_games_nick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "42")
+                store.remember_profile("4", "ACBP", "77")
+                store.update_profile("77", {"uniquenick": "fe77"})
+                store.remember_profile("4", "ACBP", "77")
+                emblem = store.profile_for("4", "YFEP")
+                portrait = store.profile_for("4", "ACBP")
+            finally:
+                store.close()
+        assert emblem is not None and portrait is not None
+        self.assertEqual(emblem.uniquenick, "fe42")
+        self.assertEqual(portrait.uniquenick, "")
+
 
 class RecordTests(unittest.TestCase):
     def setUp(self) -> None:
