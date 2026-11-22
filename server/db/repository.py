@@ -128,33 +128,37 @@ class PlayerStore:
         return self._commit(run)
 
     def remember_profile(self, userid: str, gamecd: str, profileid: str) -> str:
-        """Store the console's profile id and return the id that was kept.
+        """Store the profile id for this game and return the id that was kept.
 
-        A profile id that already belongs to another account is left alone.
-        The previous id for this account is returned instead.
+        An id that already belongs to another profile stays there. This game
+        keeps the id stored on its own row, or receives a free one when that
+        row does not exist yet.
         """
-        if not userid.isdigit() or not profileid.isdigit():
+        if not userid.isdigit():
             return profileid
         uid = int(userid)
-        pid = int(profileid)
         game = _key(gamecd)
+        requested = _requested_profile_id(profileid)
         now = int(time.time())
 
         def run(session: Session) -> str:
-            chosen = pid
             _ensure_account(session, uid, now)
             current = session.scalar(
                 select(ProfileRow).where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
             )
-            owner = session.get(ProfileRow, chosen)
-            if owner is not None and (owner.userid != uid or owner.gamecd != game):
-                LOGGER.warning("Profile id already belongs to another account")
-                LOGGER.debug(
-                    "Profile %s belongs to userid %s; keeping a different id for userid %s",
-                    chosen,
-                    owner.userid,
-                    uid,
-                )
+            chosen = requested
+            if chosen is not None:
+                owner = session.get(ProfileRow, chosen)
+                if owner is not None and (owner.userid != uid or owner.gamecd != game):
+                    LOGGER.warning("Profile id already belongs to another profile")
+                    LOGGER.debug(
+                        "Profile %s belongs to userid %s; keeping a different id for userid %s",
+                        chosen,
+                        owner.userid,
+                        uid,
+                    )
+                    chosen = None
+            if chosen is None:
                 if current is not None:
                     chosen = int(current.profileid)
                 else:
@@ -175,10 +179,16 @@ class PlayerStore:
                     )
                 )
             else:
+                old = int(current.profileid)
+                values: dict[str, object] = {"profileid": chosen, "updated_at": now}
+                if old != chosen:
+                    if current.uniquenick in ("", f"fe{old}"):
+                        values["uniquenick"] = _key(f"fe{chosen}", limit=32)
+                    _retarget_buddies(session, old, chosen)
                 session.execute(
                     update(ProfileRow)
                     .where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
-                    .values(profileid=chosen, updated_at=now)
+                    .values(**values)
                 )
             return str(chosen)
 
@@ -348,6 +358,39 @@ class PlayerStore:
 def _ensure_account(session: Session, userid: int, now: int) -> None:
     statement = _dialect_insert(session)(Account).values(userid=userid, created_at=now)
     session.execute(statement.on_conflict_do_nothing(index_elements=["userid"]))
+
+
+def _retarget_buddies(session: Session, old: int, new: int) -> None:
+    """Point friend links at a profile id that just moved."""
+    rows = session.scalars(
+        select(Buddy).where((Buddy.owner_profileid == old) | (Buddy.friend_profileid == old))
+    ).all()
+    pairs = [
+        (
+            new if row.owner_profileid == old else int(row.owner_profileid),
+            new if row.friend_profileid == old else int(row.friend_profileid),
+        )
+        for row in rows
+    ]
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    seen: set[tuple[int, int]] = set()
+    for owner, friend in pairs:
+        if owner == friend or (owner, friend) in seen:
+            continue
+        seen.add((owner, friend))
+        session.add(Buddy(owner_profileid=owner, friend_profileid=friend))
+
+
+def _requested_profile_id(profileid: str) -> int | None:
+    """The id the console sent, when it fits in the range the console stores."""
+    if not profileid.isdigit():
+        return None
+    value = int(profileid)
+    if 1 <= value <= _PROFILE_MAX:
+        return value
+    return None
 
 
 def _unused_profile_id(session: Session) -> int:

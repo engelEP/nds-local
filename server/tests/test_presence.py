@@ -33,10 +33,8 @@ class ProfileIdTests(unittest.TestCase):
     def test_saved_profile_is_echoed(self) -> None:
         self.assertEqual(profile_id("3213702132725", "4821"), "4821")
 
-    def test_nas_userid_does_not_become_the_profile(self) -> None:
-        chosen = profile_id("3213702132725", "")
-        self.assertNotEqual(chosen, "3213702132725")
-        self.assertLessEqual(int(chosen), 0x7FFFFFFF)
+    def test_a_missing_profile_id_is_left_blank(self) -> None:
+        self.assertEqual(profile_id("3213702132725", ""), "")
 
 
 class HandshakeTests(unittest.TestCase):

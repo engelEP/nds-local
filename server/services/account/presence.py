@@ -87,20 +87,18 @@ def parse_messages(data: str) -> tuple[list[dict[str, str]], str]:
         messages.append(fields)
 
 
-def profile_id(userid: str, requested: str) -> str:
-    """A profile id the console can store in 32 bits.
+def profile_id(_userid: str, requested: str) -> str:
+    """The profile id the console already saved.
 
-    The console sends the id it saved on an earlier login. That value has to
-    come back unchanged. A NAS userid is longer than 32 bits, so it cannot
-    be used when the console did not send one.
+    That value has to come back unchanged. An empty request means this game
+    has not saved one yet. The account userid is not a profile id, so it is
+    not turned into one here.
     """
     if requested.isdigit():
         value = int(requested)
         if 1 <= value <= _PROFILE_MAX:
             return str(value)
-    digest = hashlib.md5(userid.encode("ascii")).digest()
-    value = int.from_bytes(digest[:4], "big") & _PROFILE_MAX
-    return str(value or 1)
+    return ""
 
 
 def _wire(value: str) -> str:
@@ -418,7 +416,7 @@ def _assign_profile_id(
     gamecd: str,
     requested: str,
 ) -> str:
-    """The id the console already saved, or the one stored for this account."""
+    """The id the console saved, or the one already stored for this game."""
     if players is not None and requested == "":
         stored = players.profile_for(userid, gamecd)
         if stored is not None:
