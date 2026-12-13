@@ -7,7 +7,12 @@ name = "nds-local"
 version = "0.1.0"
 description = "Local server for a Nintendo DS game running in melonDS"
 requires-python = ">=3.15"
-dependencies = ["alembic>=1.14", "pydantic>=2.10", "sqlalchemy>=2.0.36"]
+dependencies = [
+  "alembic>=1.14",
+  "pydantic>=2.10",
+  "pydantic-settings>=2.7",
+  "sqlalchemy>=2.0.36",
+]
 
 [project.optional-dependencies]
 dev = ["mypy>=1.13", "ruff>=0.8"]

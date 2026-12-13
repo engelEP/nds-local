@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from server.db.session import to_database_url
 
@@ -16,6 +18,51 @@ DEFAULT_SUFFIXES = (
     "nintendo.net",
     "gamespy.com",
 )
+
+_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
+
+class LogSettings(BaseSettings):
+    """Process log level. Debug stays off unless ``LOG_LEVEL`` says otherwise."""
+
+    model_config = SettingsConfigDict(extra="ignore", frozen=True)
+
+    log_level: str = "INFO"
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_level(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return "INFO"
+        name = value.strip().upper()
+        if name not in _LOG_LEVELS:
+            raise ValueError(f"{value} is not a log level")
+        return name
+
+    @property
+    def level(self) -> int:
+        return logging.getLevelNamesMapping()[self.log_level]
+
+
+def project_env_file() -> Path:
+    """The ``.env`` next to the ``server`` package, whatever the working directory is."""
+    return Path(__file__).resolve().parents[1] / ".env"
+
+
+def load_log_settings(env_file: Path | None = None) -> LogSettings:
+    """Read ``LOG_LEVEL`` from the environment and, when present, the project ``.env``.
+
+    A missing file leaves the level at INFO, so debug lines stay off.
+    ``env_file`` replaces the project file for tests.
+    """
+    path = project_env_file() if env_file is None else env_file
+    if not path.is_file():
+        return LogSettings()
+
+    class FileLogSettings(LogSettings):
+        model_config = SettingsConfigDict(env_file=path, extra="ignore", frozen=True)
+
+    return FileLogSettings()
 
 
 class ServerConfig(BaseModel):
