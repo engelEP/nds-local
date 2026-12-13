@@ -8,6 +8,7 @@ disconnect error on the console.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import secrets
@@ -15,14 +16,28 @@ import socket
 import threading
 
 from server.db.repository import PlayerStore, Profile
-from server.games import profile_nick
-from server.services.account.sessions import SessionStore
+from server.games import generated_nick, profile_nick
+from server.services.account.sessions import SessionStore, console_nick
 
 LOGGER = logging.getLogger(__name__)
 
 _CHALLENGE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _MAX_BUFFER = 64 * 1024
 _PROFILE_MAX = 0x7FFFFFFF
+
+
+def login_ticket() -> str:
+    """The ``lt`` field of a login reply.
+
+    Sixteen random bytes, written as GameSpy base64. ``=+/`` become ``_[]``.
+    """
+    return gamespy_base64(secrets.token_bytes(16))
+
+
+def gamespy_base64(raw: bytes) -> str:
+    """Base64 as GameSpy writes it. ``=+/`` become ``_[]``."""
+    encoded = base64.b64encode(raw).decode("ascii")
+    return encoded.replace("+", "[").replace("/", "]").replace("=", "_")
 
 
 def generate_response(
@@ -385,7 +400,20 @@ def _login(
         record.gamecd,
         message.get("profileid", ""),
     )
-    uniquenick = _profile_nick(players, record.userid, record.gamecd, profileid)
+    stored = _profile_nick(players, record.userid, record.gamecd, profileid)
+    uniquenick = stored
+    # A game with its own nick, such as Fire Emblem, keeps that nick. A game
+    # without one takes the nick built from this login's gsbrcd. A nick left
+    # over from another game is replaced too. A nick the player set is kept.
+    if not profile_nick(record.gamecd, profileid):
+        built = console_nick(record.userid, record.gsbrcd)
+        prefix = built[:9]
+        stale = not stored or (prefix != "" and stored.startswith(prefix))
+        stale = stale or generated_nick(record.gamecd, profileid, stored)
+        if built and stale:
+            uniquenick = built
+            if players is not None and profileid.isdigit() and stored != built:
+                players.update_profile(profileid, {"uniquenick": built})
     profile.clear()
     profile.update(
         {
@@ -412,7 +440,7 @@ def _login(
             ("userid", record.userid if sdk3 else profileid),
             ("profileid", profileid),
             ("uniquenick", uniquenick),
-            ("lt", secrets.token_hex(8)),
+            ("lt", login_ticket()),
             ("id", message.get("id", "1")),
         ],
     )

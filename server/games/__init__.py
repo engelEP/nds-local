@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -105,9 +105,21 @@ def generated_nick(gamecd: str, profileid: str, current: str) -> bool:
         return True
     for module, _path in _packages():
         claim = getattr(module, "claims_nick", None)
-        if callable(claim) and claim(profileid, current) and current != owned:
+        if not callable(claim) or current == owned:
+            continue
+        if claim(profileid, current) or (owned == "" and _claims_embedded_id(claim, current)):
             return True
     return False
+
+
+def _claims_embedded_id(claim: Callable[[str, str], object], current: str) -> bool:
+    """True when the nick is another profile's generated nick for this package."""
+    end = len(current)
+    while end > 0 and current[end - 1].isdigit():
+        end -= 1
+    if end in (0, len(current)):
+        return False
+    return bool(claim(current[end:], current))
 
 
 def _packages() -> Iterator[tuple[ModuleType, Path]]:
