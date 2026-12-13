@@ -128,33 +128,37 @@ class PlayerStore:
         return self._commit(run)
 
     def remember_profile(self, userid: str, gamecd: str, profileid: str) -> str:
-        """Store the console's profile id and return the id that was kept.
+        """Store the profile id for this game and return the id that was kept.
 
-        A profile id that already belongs to another account is left alone.
-        The previous id for this account is returned instead.
+        An id that already belongs to another profile stays there. This game
+        keeps the id stored on its own row, or receives a free one when that
+        row does not exist yet.
         """
-        if not userid.isdigit() or not profileid.isdigit():
+        if not userid.isdigit():
             return profileid
         uid = int(userid)
-        pid = int(profileid)
         game = _key(gamecd)
+        requested = _requested_profile_id(profileid)
         now = int(time.time())
 
         def run(session: Session) -> str:
-            chosen = pid
             _ensure_account(session, uid, now)
             current = session.scalar(
                 select(ProfileRow).where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
             )
-            owner = session.get(ProfileRow, chosen)
-            if owner is not None and (owner.userid != uid or owner.gamecd != game):
-                LOGGER.warning("Profile id already belongs to another account")
-                LOGGER.debug(
-                    "Profile %s belongs to userid %s; keeping a different id for userid %s",
-                    chosen,
-                    owner.userid,
-                    uid,
-                )
+            chosen = requested
+            if chosen is not None:
+                owner = session.get(ProfileRow, chosen)
+                if owner is not None and (owner.userid != uid or owner.gamecd != game):
+                    LOGGER.warning("Profile id already belongs to another profile")
+                    LOGGER.debug(
+                        "Profile %s belongs to userid %s; keeping a different id for userid %s",
+                        chosen,
+                        owner.userid,
+                        uid,
+                    )
+                    chosen = None
+            if chosen is None:
                 if current is not None:
                     chosen = int(current.profileid)
                 else:
@@ -165,7 +169,7 @@ class PlayerStore:
                         profileid=chosen,
                         userid=uid,
                         gamecd=game,
-                        uniquenick=_key(f"fe{chosen}", limit=32),
+                        uniquenick=_assigned_nick(game, chosen),
                         lastname="",
                         firstname="",
                         nick="",
@@ -175,10 +179,16 @@ class PlayerStore:
                     )
                 )
             else:
+                old = int(current.profileid)
+                values: dict[str, object] = {"profileid": chosen, "updated_at": now}
+                if old != chosen:
+                    _retarget_buddies(session, old, chosen)
+                if _nick_is_generated(game, old, current.uniquenick):
+                    values["uniquenick"] = _assigned_nick(game, chosen)
                 session.execute(
                     update(ProfileRow)
                     .where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
-                    .values(profileid=chosen, updated_at=now)
+                    .values(**values)
                 )
             return str(chosen)
 
@@ -296,12 +306,17 @@ class PlayerStore:
 
         return self._commit(run)
 
-    def add_buddy(self, owner: str, friend: str) -> None:
-        """Remember that one profile lists another as a friend."""
-        if not owner.isdigit() or not friend.isdigit() or owner == friend:
-            return
+    def add_buddy(self, owner: str, friend: str) -> bool:
+        """Remember that one profile lists another as a friend.
 
-        def run(session: Session) -> None:
+        A friend whose profile already belongs to another game is refused.
+        """
+        if not owner.isdigit() or not friend.isdigit() or owner == friend:
+            return False
+
+        def run(session: Session) -> bool:
+            if _other_game(session, int(owner), int(friend)):
+                return False
             statement = _dialect_insert(session)(Buddy).values(
                 owner_profileid=int(owner),
                 friend_profileid=int(friend),
@@ -311,8 +326,9 @@ class PlayerStore:
                     index_elements=["owner_profileid", "friend_profileid"]
                 )
             )
+            return True
 
-        self._commit(run)
+        return self._commit(run)
 
     def remove_buddy(self, owner: str, friend: str) -> None:
         if not owner.isdigit() or not friend.isdigit():
@@ -330,12 +346,17 @@ class PlayerStore:
             return []
 
         def run(session: Session) -> list[str]:
+            owner_id = int(owner)
             rows = session.scalars(
                 select(Buddy.friend_profileid)
-                .where(Buddy.owner_profileid == int(owner))
+                .where(Buddy.owner_profileid == owner_id)
                 .order_by(Buddy.friend_profileid)
             )
-            return [str(friend) for friend in rows]
+            return [
+                str(friend)
+                for friend in rows
+                if not _other_game(session, owner_id, int(friend))
+            ]
 
         return self._commit(run)
 
@@ -345,9 +366,67 @@ class PlayerStore:
                 return work(session)
 
 
+def _other_game(session: Session, owner: int, friend: int) -> bool:
+    """True when both profiles exist and they belong to different games."""
+    owner_row = session.get(ProfileRow, owner)
+    friend_row = session.get(ProfileRow, friend)
+    return (
+        owner_row is not None
+        and friend_row is not None
+        and owner_row.gamecd != friend_row.gamecd
+    )
+
+
+def _assigned_nick(gamecd: str, profileid: int) -> str:
+    """The nick this game gives its profile. Empty when the game does not assign one."""
+    from server.games import profile_nick
+
+    return _key(profile_nick(gamecd, str(profileid)), limit=32)
+
+
+def _nick_is_generated(gamecd: str, profileid: int, current: str) -> bool:
+    """True when the stored nick is blank or still a nick generated for a game."""
+    from server.games import generated_nick
+
+    return generated_nick(gamecd, str(profileid), current)
+
+
 def _ensure_account(session: Session, userid: int, now: int) -> None:
     statement = _dialect_insert(session)(Account).values(userid=userid, created_at=now)
     session.execute(statement.on_conflict_do_nothing(index_elements=["userid"]))
+
+
+def _retarget_buddies(session: Session, old: int, new: int) -> None:
+    """Point friend links at a profile id that just moved."""
+    rows = session.scalars(
+        select(Buddy).where((Buddy.owner_profileid == old) | (Buddy.friend_profileid == old))
+    ).all()
+    pairs = [
+        (
+            new if row.owner_profileid == old else int(row.owner_profileid),
+            new if row.friend_profileid == old else int(row.friend_profileid),
+        )
+        for row in rows
+    ]
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    seen: set[tuple[int, int]] = set()
+    for owner, friend in pairs:
+        if owner == friend or (owner, friend) in seen:
+            continue
+        seen.add((owner, friend))
+        session.add(Buddy(owner_profileid=owner, friend_profileid=friend))
+
+
+def _requested_profile_id(profileid: str) -> int | None:
+    """The id the console sent, when it fits in the range the console stores."""
+    if not profileid.isdigit():
+        return None
+    value = int(profileid)
+    if 1 <= value <= _PROFILE_MAX:
+        return value
+    return None
 
 
 def _unused_profile_id(session: Session) -> int:

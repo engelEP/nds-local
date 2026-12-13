@@ -12,13 +12,15 @@ from server.services.account.available import AvailableServer, availability_repl
 from server.services.account.nas import NasService
 from server.services.account.presence import (
     PresenceServer,
+    gamespy_base64,
     gamespy_message,
     generate_proof,
     generate_response,
+    login_ticket,
     parse_messages,
     profile_id,
 )
-from server.services.account.sessions import SessionStore, parse_form
+from server.services.account.sessions import SessionStore, console_nick, parse_form
 
 
 class ProofTests(unittest.TestCase):
@@ -28,15 +30,23 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(response, "2695026d81cad8318b7a41d34aab6131")
         self.assertEqual(proof, "faff64e1cf1759d6058fa5013f1d73e0")
 
+    def test_login_ticket_is_gamespy_base64(self) -> None:
+        raw = bytes([0xFB, 0xFF, 0xBF]) + bytes(13)
+        self.assertEqual(gamespy_base64(raw), "[][]AAAAAAAAAAAAAAAAAA__")
+        ticket = login_ticket()
+        self.assertEqual(len(ticket), 24)
+        self.assertTrue(ticket.endswith("__"))
+        self.assertNotIn("=", ticket)
+        self.assertNotIn("+", ticket)
+        self.assertNotIn("/", ticket)
+
 
 class ProfileIdTests(unittest.TestCase):
     def test_saved_profile_is_echoed(self) -> None:
         self.assertEqual(profile_id("3213702132725", "4821"), "4821")
 
-    def test_nas_userid_does_not_become_the_profile(self) -> None:
-        chosen = profile_id("3213702132725", "")
-        self.assertNotEqual(chosen, "3213702132725")
-        self.assertLessEqual(int(chosen), 0x7FFFFFFF)
+    def test_a_missing_profile_id_is_left_blank(self) -> None:
+        self.assertEqual(profile_id("3213702132725", ""), "")
 
 
 class HandshakeTests(unittest.TestCase):
@@ -71,7 +81,7 @@ class HandshakeTests(unittest.TestCase):
                 + fields["token"]
                 + "\\response\\"
                 + response
-                + "\\profileid\\42\\gamename\\fireemblemds\\id\\1\\final\\"
+                + "\\profileid\\42\\gamename\\fireemblemds\\sdkrevision\\3\\id\\1\\final\\"
             )
             sock.sendall(login.encode("ascii"))
             replies = _read_until(sock, "lc")
@@ -174,7 +184,9 @@ class HandshakeTests(unittest.TestCase):
             players.remember_profile("4", "YFEP", "42")
             sessions = SessionStore(players)
             nas = NasService(sessions, "dls1.nintendowifi.net")
-            server = PresenceServer("127.0.0.1", 0, sessions, players)
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
             server.start()
             try:
                 added = _exchange_all(
@@ -201,6 +213,7 @@ class HandshakeTests(unittest.TestCase):
         listed = [item for item in replies if item["__cmd__"] == "bdy"]
         self.assertEqual(listed[-1]["__cmd_val__"], "1")
         self.assertEqual(listed[-1]["list"], "900000001")
+        friends_at = next(index for index, item in enumerate(replies) if item["__cmd__"] == "bdy")
         login_at = next(
             index
             for index, item in enumerate(replies)
@@ -211,7 +224,169 @@ class HandshakeTests(unittest.TestCase):
             for index, item in enumerate(replies)
             if item["__cmd__"] == "bm" and item["__cmd_val__"] == "1"
         )
+        self.assertLess(friends_at, login_at)
         self.assertLess(login_at, authorized_at)
+
+    def test_an_older_sdk_gets_login_before_the_friend_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
+            server.start()
+            try:
+                replies = _login_replies(
+                    nas,
+                    server.address,
+                    "3000000000",
+                    "YFEP",
+                    "42",
+                    until="bdy",
+                    sdk="",
+                    gamename="fireemblemds",
+                )
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual(replies[0]["__cmd__"], "lc")
+        self.assertEqual(replies[0]["__cmd_val__"], "2")
+        self.assertEqual(replies[0]["userid"], "42")
+        self.assertEqual(replies[0]["profileid"], "42")
+        friends_at = next(index for index, item in enumerate(replies) if item["__cmd__"] == "bdy")
+        self.assertGreater(friends_at, 0)
+
+    def test_a_game_without_friends_gets_only_the_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer(
+                "127.0.0.1", 0, sessions, players, frozenset({"fireemblemds"})
+            )
+            server.start()
+            try:
+                replies = _login_replies(
+                    nas,
+                    server.address,
+                    "3000000000",
+                    "ACBP",
+                    "42",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    trail=True,
+                )
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual([item["__cmd__"] for item in replies], ["lc"])
+        self.assertEqual(replies[0]["__cmd_val__"], "2")
+        self.assertEqual(replies[0]["userid"], "42")
+        self.assertEqual(replies[0]["profileid"], "42")
+        self.assertEqual(replies[0]["uniquenick"], "")
+
+    def test_a_game_without_its_own_nick_uses_the_gsbrcd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer("127.0.0.1", 0, sessions, players, frozenset())
+            server.start()
+            try:
+                portrait = _login_replies(
+                    nas,
+                    server.address,
+                    "4",
+                    "ACBP",
+                    "42",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    gsbrcd="ACBPxyz1234",
+                )
+                emblem = _login_replies(
+                    nas,
+                    server.address,
+                    "4",
+                    "YFEP",
+                    "7",
+                    until="lc",
+                    sdk="3",
+                    gamename="fireemblemds",
+                    gsbrcd="YFEPxyz1234",
+                )
+                refreshed = _login_replies(
+                    nas,
+                    server.address,
+                    "4",
+                    "ACBP",
+                    "42",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    gsbrcd="ACBPnew9999",
+                )
+                players.update_profile("42", {"uniquenick": "marth"})
+                kept = _login_replies(
+                    nas,
+                    server.address,
+                    "4",
+                    "ACBP",
+                    "42",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    gsbrcd="ACBPzzz0000",
+                )
+                stored = players.profile_for("4", "ACBP")
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual(console_nick("443357202", "ADAJ20m3lj3"), "000d6q60iADAJ20m3lj3")
+        self.assertEqual(portrait[0]["uniquenick"], "000000004ACBPxyz1234")
+        self.assertEqual(len(portrait[0]["lt"]), 24)
+        self.assertTrue(portrait[0]["lt"].endswith("__"))
+        self.assertEqual(emblem[0]["uniquenick"], "fe7")
+        self.assertEqual(refreshed[0]["uniquenick"], "000000004ACBPnew9999")
+        self.assertEqual(kept[0]["uniquenick"], "marth")
+        assert stored is not None
+        self.assertEqual(stored.uniquenick, "marth")
+
+    def test_a_reused_profile_drops_another_games_nick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            players.remember_profile("4", "ACBP", "42")
+            players.update_profile("42", {"uniquenick": "fe818351861"})
+            sessions = SessionStore(players)
+            nas = NasService(sessions, "dls1.nintendowifi.net")
+            server = PresenceServer("127.0.0.1", 0, sessions, players, frozenset())
+            server.start()
+            try:
+                replies = _login_replies(
+                    nas,
+                    server.address,
+                    "4",
+                    "ACBP",
+                    "",
+                    until="lc",
+                    sdk="",
+                    gamename="draculagolds",
+                    gsbrcd="ACBE04sksmc",
+                )
+                stored = players.profile_for("4", "ACBP")
+            finally:
+                server.stop()
+                server.join(timeout=2)
+                players.close()
+        self.assertEqual(replies[0]["profileid"], "42")
+        self.assertEqual(replies[0]["uniquenick"], "000000004ACBE04sksmc")
+        assert stored is not None
+        self.assertEqual(stored.uniquenick, "000000004ACBE04sksmc")
 
     def test_keepalive_is_answered(self) -> None:
         with socket.create_connection(self.address, timeout=2) as sock:
@@ -244,24 +419,38 @@ def _login_replies(
     gamecd: str,
     profileid: str,
     until: str = "lc",
+    sdk: str = "3",
+    gamename: str = "fireemblemds",
+    trail: bool = False,
+    gsbrcd: str = "",
 ) -> list[dict[str, str]]:
-    _status, body = nas.handle("/ac", {"action": "login", "userid": userid, "gamecd": gamecd})
+    form = {"action": "login", "userid": userid, "gamecd": gamecd}
+    if gsbrcd:
+        form["gsbrcd"] = gsbrcd
+    _status, body = nas.handle("/ac", form)
     fields = parse_form(body)
     with socket.create_connection(address, timeout=2) as sock:
         sock.settimeout(2)
         challenge = _read_message(sock)["challenge"]
         response = generate_response(challenge, fields["challenge"], "CLIENTCHAL", fields["token"])
         requested = f"\\profileid\\{profileid}" if profileid else ""
+        revision = f"\\sdkrevision\\{sdk}" if sdk else ""
         login = (
             "\\login\\\\challenge\\CLIENTCHAL\\authtoken\\"
             + fields["token"]
             + "\\response\\"
             + response
             + requested
-            + "\\gamename\\fireemblemds\\sdkrevision\\3\\id\\1\\final\\"
+            + "\\gamename\\"
+            + gamename
+            + revision
+            + "\\id\\1\\final\\"
         )
         sock.sendall(login.encode("ascii"))
-        return _read_until(sock, until)
+        found = _read_until(sock, until)
+        if trail:
+            found.extend(_read_rest(sock))
+        return found
 
 
 def _login(
@@ -283,7 +472,11 @@ def _exchange(
     follow: bytes,
     command: str,
 ) -> dict[str, str]:
-    return _exchange_all(nas, address, userid, gamecd, profileid, follow, command)[-1]
+    found = _exchange_all(nas, address, userid, gamecd, profileid, follow, command)
+    for item in reversed(found):
+        if item["__cmd__"] == command:
+            return item
+    raise AssertionError(found)
 
 
 def _exchange_all(
@@ -327,6 +520,24 @@ def _read_until(sock: socket.socket, command: str) -> list[dict[str, str]]:
         if any(item["__cmd__"] == command for item in found):
             return found
     raise AssertionError(found)
+
+
+def _read_rest(sock: socket.socket) -> list[dict[str, str]]:
+    """Messages that arrive after the one the test was waiting for."""
+    found: list[dict[str, str]] = []
+    pending = ""
+    sock.settimeout(0.2)
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            pending += chunk.decode("ascii")
+            messages, pending = parse_messages(pending)
+            found.extend(messages)
+    except TimeoutError:
+        return found
+    return found
 
 
 class AvailableTests(unittest.TestCase):

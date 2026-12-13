@@ -32,6 +32,7 @@ class LoginRecord:
     userid: str
     challenge: str
     gamecd: str
+    gsbrcd: str = ""
 
 
 class SessionStore:
@@ -50,9 +51,14 @@ class SessionStore:
                 self._next_id += 1
         return Session(userid=userid, token=_token(), challenge=_challenge())
 
-    def login(self, userid: str, gamecd: str = "") -> Session:
+    def login(self, userid: str, gamecd: str = "", gsbrcd: str = "") -> Session:
         session = Session(userid=userid, token=_token(), challenge=_challenge())
-        record = LoginRecord(userid=userid, challenge=session.challenge, gamecd=gamecd)
+        record = LoginRecord(
+            userid=userid,
+            challenge=session.challenge,
+            gamecd=gamecd,
+            gsbrcd=gsbrcd,
+        )
         with self._lock:
             self._logins[session.token] = record
         return session
@@ -128,6 +134,30 @@ def form_body(fields: dict[str, str]) -> bytes:
 def _form_token(value: str) -> str:
     """Keep the body on one line. A value with '&' or a newline would split fields."""
     return "".join(char for char in value if 32 <= ord(char) < 127 and char != "&")
+
+
+_NICK_ALPHABET = "0123456789abcdefghijklmnopqrstuv"
+
+
+def console_nick(userid: str, gsbrcd: str) -> str:
+    """The nick a Nitro-era game builds from its account id and ``gsbrcd``.
+
+    The first nine characters are the account id in base 32, padded with
+    zeros. The ``gsbrcd`` the console sent follows them. A game that assigns
+    its own nick does not use this value.
+    """
+    if not userid.isdigit() or not gsbrcd:
+        return ""
+    number = int(userid)
+    encoded = ""
+    while number:
+        encoded += _NICK_ALPHABET[number & 0x1F]
+        number >>= 5
+    prefix = encoded[::-1].rjust(9, "0")
+    tail = "".join(char for char in gsbrcd if char != "\\" and 32 <= ord(char) < 127)
+    if not tail:
+        return ""
+    return (prefix + tail)[:64]
 
 
 def now_stamp() -> str:

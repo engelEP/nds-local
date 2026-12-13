@@ -68,6 +68,97 @@ class ProfileTests(unittest.TestCase):
         assert moved is not None
         self.assertEqual(moved.profileid, other)
 
+    def test_another_game_gets_its_own_profile_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("3213702132725", "YFEP", "818351861")
+                first = store.remember_profile("3213702132725", "ACBP", "")
+                second = store.remember_profile("3213702132725", "ACBP", "")
+                kept = store.profile_for("3213702132725", "YFEP")
+                portrait = store.profile_for("3213702132725", "ACBP")
+            finally:
+                store.close()
+        self.assertNotEqual(first, "818351861")
+        self.assertNotEqual(first, "3213702132725")
+        self.assertEqual(second, first)
+        assert kept is not None and portrait is not None
+        self.assertEqual(kept.profileid, "818351861")
+        self.assertEqual(portrait.profileid, first)
+
+    def test_a_profile_id_taken_by_another_game_stays_there(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "818351861")
+                other = store.remember_profile("4", "ACBP", "818351861")
+                again = store.remember_profile("4", "ACBP", "818351861")
+                owner = store.profile_by_id("818351861")
+            finally:
+                store.close()
+        self.assertNotEqual(other, "818351861")
+        self.assertEqual(again, other)
+        assert owner is not None
+        self.assertEqual(owner.gamecd, "YFEP")
+
+    def test_moving_a_profile_id_keeps_its_friends_and_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "42")
+                store.remember_profile("5", "YFEP", "7")
+                store.add_buddy("42", "7")
+                store.add_buddy("7", "42")
+                store.put_record("YFEP", "loan_unit", "42", "0", "Abel", b"unit")
+                moved = store.remember_profile("4", "YFEP", "99")
+                profile = store.profile_by_id("99")
+                record = store.get_record("YFEP", "loan_unit", "99", "0")
+                friends = store.list_buddies("99")
+                left = store.list_buddies("42")
+                inbound = store.list_buddies("7")
+            finally:
+                store.close()
+        self.assertEqual(moved, "99")
+        assert profile is not None
+        self.assertEqual(profile.uniquenick, "fe99")
+        assert record is not None
+        self.assertEqual(record.payload, b"unit")
+        self.assertEqual(friends, ["7"])
+        self.assertEqual(inbound, ["99"])
+        self.assertEqual(left, [])
+
+    def test_a_friend_from_another_game_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "42")
+                store.remember_profile("4", "ACBP", "77")
+                store.remember_profile("5", "YFEP", "7")
+                refused = store.add_buddy("42", "77")
+                store.add_buddy("42", "7")
+                store.add_buddy("42", "900000001")
+                friends = store.list_buddies("42")
+            finally:
+                store.close()
+        self.assertFalse(refused)
+        self.assertEqual(friends, ["7", "900000001"])
+
+    def test_a_profile_keeps_only_its_games_nick(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                store.remember_profile("4", "YFEP", "42")
+                store.remember_profile("4", "ACBP", "77")
+                store.update_profile("77", {"uniquenick": "fe77"})
+                store.remember_profile("4", "ACBP", "77")
+                emblem = store.profile_for("4", "YFEP")
+                portrait = store.profile_for("4", "ACBP")
+            finally:
+                store.close()
+        assert emblem is not None and portrait is not None
+        self.assertEqual(emblem.uniquenick, "fe42")
+        self.assertEqual(portrait.uniquenick, "")
+
 
 class RecordTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -130,4 +130,4 @@ def _nick(players: PlayerStore | None, profile_id: str) -> str:
     profile = players.profile_by_id(profile_id)
     if profile is None:
         return ""
-    return profile.uniquenick or f"fe{profile_id}"
+    return profile.uniquenick

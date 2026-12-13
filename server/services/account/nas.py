@@ -49,8 +49,9 @@ class NasService:
         if not userid:
             LOGGER.warning("NAS login without userid")
             return {"retry": "1", "returncd": "1100", "locator": "gamespy.com"}
-        gamecd = form.get("gamecd", "") or form.get("gsbrcd", "")[:4]
-        session = self._sessions.login(userid, gamecd)
+        gsbrcd = form.get("gsbrcd", "")
+        gamecd = form.get("gamecd", "") or gsbrcd[:4]
+        session = self._sessions.login(userid, gamecd, gsbrcd)
         return {
             "retry": "0",
             "returncd": "001",

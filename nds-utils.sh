@@ -61,9 +61,12 @@ if [ "$down" -eq 1 ]; then
     cd "$root"
     docker build -f docker/Dockerfile -t nds-local .
     docker rm -f nds-local >/dev/null 2>&1 || true
-    exec docker run --rm \
-        -v nds-local-data:/var/lib/nds-local \
-        nds-local --down --database /var/lib/nds-local/nds.sqlite
+    set -- docker run --rm \
+        -v nds-local-data:/var/lib/nds-local
+    if [ -f .env ]; then
+        set -- "$@" --env-file .env
+    fi
+    exec "$@" nds-local --down --database /var/lib/nds-local/nds.sqlite
 fi
 
 if ! command -v powershell.exe >/dev/null 2>&1; then

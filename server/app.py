@@ -9,7 +9,7 @@ import threading
 
 from server.config import ServerConfig
 from server.db.repository import PlayerStore
-from server.games import load_catalogs, load_stats_games
+from server.games import load_catalogs, load_friend_games, load_stats_games
 from server.net.dns import DnsServer, answer_ip_for
 from server.net.http import build_http_server
 from server.net.ssl_proxy import start_ssl_proxy
@@ -114,7 +114,13 @@ def _bind_presence(
     dns: DnsServer,
 ) -> PresenceServer:
     try:
-        return PresenceServer(config.bind_host, config.presence_port, sessions, players)
+        return PresenceServer(
+            config.bind_host,
+            config.presence_port,
+            sessions,
+            players,
+            load_friend_games(),
+        )
     except OSError as exc:
         dns.stop()
         dns.join(timeout=2)
