@@ -17,3 +17,5 @@ server/tests
 .env.*
 *.log
 vs-code.json
+**/node_modules
+web/dist

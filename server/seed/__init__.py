@@ -18,6 +18,10 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# The stand-in rows of ``profile.sql``, which spells the numbers out.
+SAMPLE_USERID = "900000001"
+SAMPLE_PROFILEID = "900000001"
+
 
 def load_seeds() -> list[str]:
     """SQL scripts in this folder, in filename order."""

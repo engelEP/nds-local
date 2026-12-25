@@ -1,6 +1,15 @@
-# Compile OpenSSL 1.0.2 and the SSLv3 proxy, then sign the certificate the
-# console accepts. The runtime image only keeps Python, the proxy, and that
-# certificate.
+# Compile OpenSSL 1.0.2 and the SSLv3 proxy, sign the certificate the console
+# accepts, and build the admin panel. The runtime image only keeps Python, the
+# proxy, that certificate, and the built page.
+FROM node:24-slim AS web
+
+WORKDIR /web
+# Packages come from the lock file alone, so source edits keep the npm layer.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM ubuntu:24.04 AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -40,11 +49,12 @@ COPY server/ server/
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=build /src/bin/ds_ssl_proxy bin/ds_ssl_proxy
 COPY --from=build /src/certs/server.key /src/certs/server.chain.crt certs/
+COPY --from=web /web/dist web/dist/
 
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh bin/ds_ssl_proxy \
     && chmod 644 certs/server.chain.crt \
     && chmod 600 certs/server.key
 
-EXPOSE 53/udp 80/tcp 443/tcp 29900/tcp 29901/tcp 29920/tcp 27900/udp
+EXPOSE 53/udp 80/tcp 443/tcp 29900/tcp 29901/tcp 29920/tcp 27900/udp 8080/tcp
 
 ENTRYPOINT ["docker-entrypoint.sh"]

@@ -99,6 +99,7 @@ class BindFailureTests(unittest.TestCase):
                 presence_port=ports["presence_port"],
                 search_port=ports["search_port"],
                 available_port=ports["available_port"],
+                admin_port=0,
             )
             with self.assertRaisesRegex(BindError, "gamestats port .* already in use"):
                 serve(config)

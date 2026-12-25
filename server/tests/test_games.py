@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from server.games import Game, GameRegistry, NickPolicy, load_games, registry
+from server.games import OTHER_GAME_ID, Game, GameRegistry, NickPolicy, load_games, registry
 from server.games.dq9 import DragonQuest9Catalog
 
 
@@ -33,6 +35,20 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(games.assigned_nick("YFEE", 7), "fe7")
         self.assertEqual(games.assigned_nick("YDQE", 7), "")
 
+    def test_games_are_found_by_game_code(self) -> None:
+        games = load_games()
+        found = {game.id: (game.title, game.friend_code_key) for game in games.games}
+        self.assertEqual(
+            found,
+            {
+                "dq9": ("Dragon Quest IX", ""),
+                "fe11": ("Fire Emblem: Shadow Dragon", "YFEE"),
+            },
+        )
+        for gamecd, expected in (("YDQE", "dq9"), ("YFEP", "fe11"), ("ACBP", None), ("", None)):
+            game = games.for_code(gamecd)
+            self.assertEqual(None if game is None else game.id, expected, gamecd)
+
     def test_each_load_scans_the_packages_once(self) -> None:
         with mock.patch.object(registry, "game_packages", wraps=registry.game_packages) as scan:
             games = load_games()
@@ -40,9 +56,17 @@ class RegistryTests(unittest.TestCase):
             games.is_generated_nick("ACBP", 7, "fe8")
         self.assertEqual(scan.call_count, 1)
 
+    def test_no_package_may_take_the_reserved_id(self) -> None:
+        package = SimpleNamespace(load_game=lambda _clock: Game(id=OTHER_GAME_ID))
+        found = [(package, Path("taken"))]
+        with mock.patch.object(registry, "game_packages", return_value=found):
+            with self.assertRaisesRegex(ValueError, "taken"):
+                load_games()
+
     def test_an_empty_registry(self) -> None:
         games = GameRegistry([Game()])
         self.assertEqual(games.catalogs, [])
+        self.assertIsNone(games.for_code("YFEE"))
         self.assertEqual(games.record_kinds, {})
         self.assertEqual(games.friend_games, frozenset())
         self.assertEqual(games.assigned_nick("YFEE", 7), "")

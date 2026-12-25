@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from server.services.downloads import FileEntry, GameCatalog, servable_name
@@ -21,14 +22,28 @@ _MAX_BYTES = 2 * 1024 * 1024
 _SKIP_NAMES = {"readme.md"}
 _SHOP_EPOCH = 1279267200  # 2010-07-16 08:00 UTC
 _SHOP_WEEK = 7 * 24 * 60 * 60
-_SHOP_COUNT = 52
+SHOP_COUNT = 52
 _SHOP_FILES = (("auction.bin", "auction"), ("mes.bin", "mes"))
+
+
+@dataclass(frozen=True)
+class ShopWeek:
+    """One week of the shop calendar, with the dates it is on sale."""
+
+    index: int
+    name: str
+    starts_at: int
+    ends_at: int
 
 
 def shop_week(now: float) -> int:
     """Week index 0–51 on the repeating 52-week DQVC calendar."""
-    elapsed = int(now) - _SHOP_EPOCH
-    return (elapsed // _SHOP_WEEK) % _SHOP_COUNT
+    return _weeks_elapsed(now) % SHOP_COUNT
+
+
+def _weeks_elapsed(now: float) -> int:
+    """Whole weeks since the calendar began. Negative before it did."""
+    return (int(now) - _SHOP_EPOCH) // _SHOP_WEEK
 
 
 class DragonQuest9Catalog(GameCatalog):
@@ -70,6 +85,20 @@ class DragonQuest9Catalog(GameCatalog):
             return _read_file(week, name)
         return _read_file(folder, name)
 
+    def shop_weeks(self, start: int = 0, count: int = SHOP_COUNT) -> list[ShopWeek]:
+        """Of the 52 weeks from the current one on, ``count`` from the ``start``-th."""
+        first = _weeks_elapsed(self._clock())
+        library = self._weeks_library()
+        folders = [] if library is None else _week_folders(library)
+        weeks: list[ShopWeek] = []
+        for number in range(first, first + SHOP_COUNT)[start : start + count]:
+            index = number % SHOP_COUNT
+            folder = _find_week(folders, index)
+            name = f"Week {index}" if folder is None else folder.name[3:].replace("_", " ")
+            starts_at = _SHOP_EPOCH + number * _SHOP_WEEK
+            weeks.append(ShopWeek(index, name, starts_at, starts_at + _SHOP_WEEK))
+        return weeks
+
     def log_inventory(self) -> None:
         week = self._week_folder()
         if week is not None:
@@ -92,14 +121,11 @@ class DragonQuest9Catalog(GameCatalog):
         library = self._weeks_library()
         if library is None:
             return None
-        prefix = f"{shop_week(self._clock()):02d}_"
-        matches = sorted(
-            path for path in library.iterdir() if path.is_dir() and path.name.startswith(prefix)
-        )
-        if not matches:
-            LOGGER.warning("DQ9 shop week %s is missing under %s", prefix, library)
-            return None
-        return matches[0]
+        index = shop_week(self._clock())
+        found = _find_week(_week_folders(library), index)
+        if found is None:
+            LOGGER.warning("DQ9 shop week %02d_ is missing under %s", index, library)
+        return found
 
     def _folder(self, game_code: str) -> Path | None:
         folder = (self._root / game_code.upper()).resolve()
@@ -107,6 +133,16 @@ class DragonQuest9Catalog(GameCatalog):
         if folder.parent != root or not folder.is_dir():
             return None
         return folder
+
+
+def _week_folders(library: Path) -> list[Path]:
+    return sorted(path for path in library.iterdir() if path.is_dir())
+
+
+def _find_week(folders: list[Path], index: int) -> Path | None:
+    """The folder of one week, named ``NN_Title``."""
+    prefix = f"{index:02d}_"
+    return next((path for path in folders if path.name.startswith(prefix)), None)
 
 
 def _rotating_entries(region: Path, week: Path | None) -> list[FileEntry]:

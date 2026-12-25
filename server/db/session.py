@@ -61,7 +61,7 @@ def downgrade_database(database: Path | str, step: str = "-1") -> None:
                 connection.commit()
                 raise NoRevision(
                     "the database was on a removed catalog revision and is now at "
-                    "0001_initial. Run --down again to drop the tables."
+                    "0001_initial. Run --down again to undo that revision and drop the tables."
                 )
             connection.commit()
             config.attributes["connection"] = connection

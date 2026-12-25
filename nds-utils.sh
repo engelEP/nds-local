@@ -16,8 +16,9 @@ console.
   ./nds-utils.sh
 
 --down undoes one revision in the nds-local-data volume. If the server is
-running, it is stopped so the file can be written. The initial revision
-drops the account, profile, and record tables.
+running, it is stopped so the file can be written. The first --down removes
+the server settings and the account labels (0002_admin). A second one drops
+the account, profile, and record tables.
 
   ./nds-utils.sh --down
 

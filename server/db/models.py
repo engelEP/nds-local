@@ -1,9 +1,15 @@
-"""Tables shared by every game. The migration freezes this shape."""
+"""Tables shared by every game. The migrations freeze this shape."""
 
 from __future__ import annotations
 
 from sqlalchemy import BigInteger, ForeignKey, Integer, LargeBinary, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+PROFILE_MAX = 0x7FFFFFFF
+"""The highest profile id a console can store."""
+
+COLUMN_MAX = 2**63 - 1
+"""The highest number a ``BigInteger`` column holds."""
 
 
 class Base(DeclarativeBase):
@@ -15,6 +21,7 @@ class Account(Base):
 
     userid: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
+    label: Mapped[str] = mapped_column(Text, default="", server_default="")
 
 
 class ProfileRow(Base):
@@ -64,3 +71,12 @@ class Buddy(Base):
 
     owner_profileid: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     friend_profileid: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
+class Setting(Base):
+    """A value the server keeps across restarts."""
+
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)

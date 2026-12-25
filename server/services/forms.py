@@ -76,5 +76,5 @@ def _form_token(value: str) -> str:
     return "".join(char for char in value if 32 <= ord(char) < 127 and char != "&")
 
 
-def now_stamp() -> str:
-    return time.strftime("%Y%m%d%H%M%S", time.gmtime())
+def now_stamp(now: float) -> str:
+    return time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
