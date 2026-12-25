@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from server.config import DOWNLOAD_HOST
 from server.services.account.nas import NasService
-from server.services.account.sessions import decode_form, encode_form_body, parse_form
 from server.services.downloads import DownloadService
+from server.services.forms import decode_form, encode_form_body, parse_form
 
 LOGGER = logging.getLogger(__name__)
 
 _MAX_BODY = 64 * 1024
-_DEFAULT_HOST = "dls1.nintendowifi.net"
 
 
 def build_http_server(
@@ -110,12 +110,12 @@ def content_length(raw: str | None) -> int | None:
 def safe_host(raw: str | None) -> str:
     """A Host header that can be written back into one response header."""
     if not raw:
-        return _DEFAULT_HOST
+        return DOWNLOAD_HOST
     host = raw.split(",")[0].strip()
     if not host or not host.isascii():
-        return _DEFAULT_HOST
+        return DOWNLOAD_HOST
     if any(char in host for char in "\r\n\x00 /\\@?#"):
-        return _DEFAULT_HOST
+        return DOWNLOAD_HOST
     return host
 
 

@@ -1,16 +1,23 @@
-"""Log level comes from the environment, and debug stays off without one."""
+"""Command line flags and the log level."""
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from server.config import load_log_settings, project_env_file
+from server.config import (
+    ServerConfig,
+    load_log_settings,
+    parse_args,
+    project_env_file,
+)
 
 
 class LogSettingsTests(unittest.TestCase):
@@ -70,3 +77,73 @@ class LogSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValidationError):
                 load_log_settings(Path(tmp) / "missing.env")
+
+
+PORT_FLAGS = (
+    "--dns-port",
+    "--http-port",
+    "--ssl-port",
+    "--presence-port",
+    "--search-port",
+    "--available-port",
+    "--gamestats-port",
+)
+
+
+class ParseArgsTests(unittest.TestCase):
+    def _rejected(self, argv: list[str]) -> str:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            parse_args(argv)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        return stderr.getvalue()
+
+    def test_no_flags_gives_the_model_defaults(self) -> None:
+        self.assertEqual(parse_args([]), ServerConfig())
+
+    def test_every_port_flag_reaches_its_field(self) -> None:
+        for number, flag in enumerate(PORT_FLAGS, start=1000):
+            with self.subTest(flag=flag):
+                field = flag.removeprefix("--").replace("-", "_")
+                config = parse_args([flag, str(number)])
+                self.assertEqual(config, ServerConfig.model_validate({field: number}))
+
+    def test_other_flags_reach_their_fields(self) -> None:
+        config = parse_args(
+            ["--bind", "0.0.0.0", "--answer-ip", "192.0.2.1", "--cert", "a.crt"]
+            + ["--key", "a.key", "--ssl-proxy", "proxy", "--down", "--database", "x.sqlite"]
+        )
+        self.assertEqual(
+            config,
+            ServerConfig(
+                bind_host="0.0.0.0",
+                answer_ip="192.0.2.1",
+                cert_file=Path("a.crt"),
+                key_file=Path("a.key"),
+                ssl_proxy=Path("proxy"),
+                down=True,
+                database="x.sqlite",
+            ),
+        )
+
+    def test_port_outside_the_range_is_rejected(self) -> None:
+        for flag in PORT_FLAGS:
+            for value in ("-1", "65536"):
+                with self.subTest(flag=flag, value=value):
+                    message = self._rejected([flag, value])
+                    self.assertIn(f"argument {flag}: invalid value {value}", message)
+                    self.assertIn("than or equal to", message)
+
+    def test_port_must_be_an_integer(self) -> None:
+        for value in ("dns", "80.0"):
+            with self.subTest(value=value):
+                message = self._rejected(["--dns-port", value])
+                self.assertIn("argument --dns-port: invalid int value", message)
+
+    def test_address_must_be_ipv4(self) -> None:
+        for flag in ("--bind", "--answer-ip"):
+            with self.subTest(flag=flag):
+                message = self._rejected([flag, "localhost"])
+                self.assertIn(f"argument {flag}:", message)
+                self.assertIn("localhost is not an IPv4 address", message)

@@ -6,9 +6,16 @@ import argparse
 import ipaddress
 import logging
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from server.db.session import to_database_url
@@ -18,6 +25,10 @@ DEFAULT_SUFFIXES = (
     "nintendo.net",
     "gamespy.com",
 )
+
+DOWNLOAD_HOST = "dls1.nintendowifi.net"
+
+Port = Annotated[int, Field(ge=0, le=65535)]
 
 _LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 
@@ -76,13 +87,13 @@ class ServerConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     bind_host: str = "127.0.0.1"
-    dns_port: int = 53
-    http_port: int = 80
-    ssl_port: int = 443
-    presence_port: int = 29900
-    search_port: int = 29901
-    available_port: int = 27900
-    gamestats_port: int = 29920
+    dns_port: Port = 53
+    http_port: Port = 80
+    ssl_port: Port = 443
+    presence_port: Port = 29900
+    search_port: Port = 29901
+    available_port: Port = 27900
+    gamestats_port: Port = 29920
     answer_ip: str = "10.64.0.1"
     cert_file: Path = Path("certs/server.chain.crt")
     key_file: Path = Path("certs/server.key")
@@ -99,107 +110,67 @@ class ServerConfig(BaseModel):
         except ipaddress.AddressValueError as exc:
             raise ValueError(f"{value} is not an IPv4 address") from exc
 
-    @field_validator(
-        "dns_port",
-        "http_port",
-        "ssl_port",
-        "presence_port",
-        "search_port",
-        "available_port",
-        "gamestats_port",
-    )
-    @classmethod
-    def _check_port(cls, value: int) -> int:
-        if not 0 <= value <= 65535:
-            raise ValueError(f"port {value} is outside 0-65535")
-        return value
-
     @property
     def service_host(self) -> str:
-        return "dls1.nintendowifi.net"
+        return DOWNLOAD_HOST
 
 
 def parse_args(argv: list[str] | None = None) -> ServerConfig:
+    """Build the config from command line flags. Omitted flags keep the model defaults."""
     parser = argparse.ArgumentParser(
         prog="nds-local",
         description=(
             "Answer a melonDS Nintendo DS session from this machine. "
             "DNS replies send Nintendo hostnames to --answer-ip."
         ),
+        argument_default=argparse.SUPPRESS,
     )
-    parser.add_argument(
+    flags: dict[str, str] = {}
+
+    def add(flag: str, field: str, **options: Any) -> None:
+        flags[field] = flag
+        parser.add_argument(flag, dest=field, **options)
+
+    add(
         "--bind",
-        type=_ipv4,
-        default="127.0.0.1",
+        "bind_host",
+        metavar="BIND",
         help="Local IPv4 address to listen on. Use 0.0.0.0 to accept other machines.",
     )
-    parser.add_argument("--dns-port", type=_port, default=53)
-    parser.add_argument("--http-port", type=_port, default=80)
-    parser.add_argument("--ssl-port", type=_port, default=443)
-    parser.add_argument(
+    add("--dns-port", "dns_port", type=int)
+    add("--http-port", "http_port", type=int)
+    add("--ssl-port", "ssl_port", type=int)
+    add("--presence-port", "presence_port", type=int)
+    add("--search-port", "search_port", type=int)
+    add("--available-port", "available_port", type=int)
+    add("--gamestats-port", "gamestats_port", type=int)
+    add(
         "--answer-ip",
-        type=_ipv4,
-        default="10.64.0.1",
+        "answer_ip",
         help="A-record returned to the console. Use 10.64.0.1 when this process runs on the phone.",
     )
-    parser.add_argument(
+    add(
         "--cert",
-        type=Path,
-        default=Path("certs/server.chain.crt"),
+        "cert_file",
+        metavar="CERT",
         help="PEM chain presented to the console on the SSL port.",
     )
-    parser.add_argument(
-        "--key",
-        type=Path,
-        default=Path("certs/server.key"),
-        help="Private key for --cert.",
-    )
-    parser.add_argument(
-        "--ssl-proxy",
-        type=Path,
-        default=Path("bin/ds_ssl_proxy"),
-        help="SSLv3 proxy built by ssl/build-proxy.sh.",
-    )
-    parser.add_argument(
-        "--down",
-        action="store_true",
-        help="Undo one schema revision and exit.",
-    )
-    parser.add_argument(
+    add("--key", "key_file", metavar="KEY", help="Private key for --cert.")
+    add("--ssl-proxy", "ssl_proxy", help="SSLv3 proxy built by ssl/build-proxy.sh.")
+    add("--down", "down", action="store_true", help="Undo one schema revision and exit.")
+    add(
         "--database",
-        default="data/nds.sqlite",
+        "database",
         help=(
             "SQLite file path, or a database URL such as "
             "postgresql+psycopg://user:pass@host:5432/nds."
         ),
     )
     args = parser.parse_args(argv)
-    return ServerConfig(
-        bind_host=args.bind,
-        dns_port=args.dns_port,
-        http_port=args.http_port,
-        ssl_port=args.ssl_port,
-        answer_ip=args.answer_ip,
-        cert_file=args.cert,
-        key_file=args.key,
-        ssl_proxy=args.ssl_proxy,
-        database=args.database,
-        down=args.down,
-    )
-
-
-def _port(raw: str) -> int:
     try:
-        port = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("port must be an integer") from exc
-    if not 0 <= port <= 65535:
-        raise argparse.ArgumentTypeError(f"port {port} is outside 0-65535")
-    return port
-
-
-def _ipv4(raw: str) -> str:
-    try:
-        return str(ipaddress.IPv4Address(raw))
-    except ipaddress.AddressValueError as exc:
-        raise argparse.ArgumentTypeError(f"{raw} is not an IPv4 address") from exc
+        return ServerConfig(**vars(args))
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        reason = error["msg"].removeprefix("Value error, ")
+        flag = flags[str(error["loc"][0])]
+        parser.error(f"argument {flag}: invalid value {error['input']!r}: {reason}")

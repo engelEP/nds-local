@@ -5,10 +5,13 @@ Catalog rows belong here. A schema change belongs in ``server/migrations``.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from server.db.repository import PlayerStore
+
+LOGGER = logging.getLogger(__name__)
 
 PROFILEID = "900000001"
 GAMECD = "YFEP"
@@ -60,5 +63,8 @@ def apply(store: PlayerStore) -> None:
     """Install the four units on profile 900000001. A matching row is left as it is."""
     current = store.get_record(GAMECD, KIND, PROFILEID, SLOT)
     if current is not None and current.payload == PAYLOAD:
+        return
+    if store.profile_by_id(PROFILEID) is None:
+        LOGGER.warning("Stand-in profile moved; its loan units are not installed")
         return
     store.put_record(GAMECD, KIND, PROFILEID, SLOT, "", PAYLOAD)

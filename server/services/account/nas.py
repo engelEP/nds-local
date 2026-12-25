@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 
-from server.services.account.sessions import SessionStore, form_body, now_stamp
+from server.db.repository import PlayerStore
+from server.services.account.sessions import SessionStore
+from server.services.forms import form_body, now_stamp
 
 LOGGER = logging.getLogger(__name__)
 
@@ -16,8 +18,9 @@ _DOWNLOAD_SERVICE = "9000"
 
 
 class NasService:
-    def __init__(self, sessions: SessionStore, service_host: str) -> None:
+    def __init__(self, sessions: SessionStore, players: PlayerStore, service_host: str) -> None:
         self._sessions = sessions
+        self._players = players
         self._service_host = service_host
 
     def handle(self, path: str, form: dict[str, str]) -> tuple[int, bytes]:
@@ -41,8 +44,8 @@ class NasService:
         return 200, form_body(fields)
 
     def _create(self) -> dict[str, str]:
-        session = self._sessions.create_account()
-        return {"retry": "0", "returncd": "002", "userid": session.userid}
+        userid = self._players.create_account()
+        return {"retry": "0", "returncd": "002", "userid": userid}
 
     def _login(self, form: dict[str, str]) -> dict[str, str]:
         userid = form.get("userid", "")

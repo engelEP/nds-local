@@ -48,6 +48,9 @@ class GameCatalog:
     def read(self, game_code: str, name: str) -> bytes | None:
         raise NotImplementedError
 
+    def log_inventory(self) -> None:
+        """Report what is on disk at startup. Silent unless a catalog overrides it."""
+
 
 def select_entries(entries: list[FileEntry], request: DownloadRequest) -> list[FileEntry]:
     chosen = [

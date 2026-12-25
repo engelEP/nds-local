@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +12,36 @@ from pathlib import Path
 from server.config import ServerConfig
 from server.db.repository import PlayerStore
 from server.db.session import NoRevision, downgrade_database, to_database_url
-from server.services.account.sessions import SessionStore
+from server.games import load_games
+from server.services.account.profiles import ProfileDirectory
+
+_GAMES = load_games()
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _claim(store: PlayerStore, userid: str, gamecd: str, profileid: str) -> str:
+    """The profile id a login of this game ends up with."""
+    return ProfileDirectory(store, _GAMES).resolve(userid, gamecd, profileid).profileid
+
+
+class LayeringTests(unittest.TestCase):
+    def test_the_database_layer_imports_no_game_or_service(self) -> None:
+        code = (
+            "import importlib, pkgutil, sys, server.db\n"
+            "for found in pkgutil.walk_packages(server.db.__path__, 'server.db.'):\n"
+            "    importlib.import_module(found.name)\n"
+            "assert 'server.db.repository' in sys.modules\n"
+            "print([name for name in sys.modules\n"
+            "       if name.startswith(('server.games', 'server.services'))])\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(done.stdout.strip(), "[]")
 
 
 class AccountTests(unittest.TestCase):
@@ -18,15 +49,30 @@ class AccountTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nds.sqlite"
             first = PlayerStore(path)
-            opened = SessionStore(first).create_account().userid
+            opened = first.create_account()
             first.close()
             second = PlayerStore(path)
             try:
-                continued = SessionStore(second).create_account().userid
+                continued = second.create_account()
             finally:
                 second.close()
         self.assertEqual(opened, "900000002")
         self.assertEqual(continued, "900000003")
+
+    def test_a_userid_at_the_column_limit_does_not_stop_new_accounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nds.sqlite"
+            first = PlayerStore(path)
+            _claim(first, str(2**63 - 1), "YFEE", "")
+            opened = first.create_account()
+            first.close()
+            second = PlayerStore(path)
+            try:
+                continued = [second.create_account(), second.create_account()]
+            finally:
+                second.close()
+        self.assertEqual(opened, "900000002")
+        self.assertEqual(continued, ["900000003", "900000004"])
 
 
 class ProfileTests(unittest.TestCase):
@@ -34,7 +80,7 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "nds.sqlite"
             store = PlayerStore(path)
-            kept = store.remember_profile("4", "YFEE", "42")
+            kept = _claim(store, "4", "YFEE", "42")
             store.update_profile("42", {"lastname": "000000000YFEE2ml3d1m", "partnerid": "11"})
             store.close()
             reopened = PlayerStore(path)
@@ -53,10 +99,10 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("4", "YFEE", "42")
+                _claim(store, "4", "YFEE", "42")
                 store.update_profile("42", {"uniquenick": "marth"})
-                other = store.remember_profile("5", "YFEE", "42")
-                store.remember_profile("4", "YFEE", "42")
+                other = _claim(store, "5", "YFEE", "42")
+                _claim(store, "4", "YFEE", "42")
                 owner = store.profile_by_id("42")
                 moved = store.profile_for("5", "YFEE")
             finally:
@@ -72,9 +118,9 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("3213702132725", "YFEP", "818351861")
-                first = store.remember_profile("3213702132725", "ACBP", "")
-                second = store.remember_profile("3213702132725", "ACBP", "")
+                _claim(store, "3213702132725", "YFEP", "818351861")
+                first = _claim(store, "3213702132725", "ACBP", "")
+                second = _claim(store, "3213702132725", "ACBP", "")
                 kept = store.profile_for("3213702132725", "YFEP")
                 portrait = store.profile_for("3213702132725", "ACBP")
             finally:
@@ -90,9 +136,9 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("4", "YFEP", "818351861")
-                other = store.remember_profile("4", "ACBP", "818351861")
-                again = store.remember_profile("4", "ACBP", "818351861")
+                _claim(store, "4", "YFEP", "818351861")
+                other = _claim(store, "4", "ACBP", "818351861")
+                again = _claim(store, "4", "ACBP", "818351861")
                 owner = store.profile_by_id("818351861")
             finally:
                 store.close()
@@ -105,12 +151,12 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("4", "YFEP", "42")
-                store.remember_profile("5", "YFEP", "7")
+                _claim(store, "4", "YFEP", "42")
+                _claim(store, "5", "YFEP", "7")
                 store.add_buddy("42", "7")
                 store.add_buddy("7", "42")
                 store.put_record("YFEP", "loan_unit", "42", "0", "Abel", b"unit")
-                moved = store.remember_profile("4", "YFEP", "99")
+                moved = _claim(store, "4", "YFEP", "99")
                 profile = store.profile_by_id("99")
                 record = store.get_record("YFEP", "loan_unit", "99", "0")
                 friends = store.list_buddies("99")
@@ -131,9 +177,9 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("4", "YFEP", "42")
-                store.remember_profile("4", "ACBP", "77")
-                store.remember_profile("5", "YFEP", "7")
+                _claim(store, "4", "YFEP", "42")
+                _claim(store, "4", "ACBP", "77")
+                _claim(store, "5", "YFEP", "7")
                 refused = store.add_buddy("42", "77")
                 store.add_buddy("42", "7")
                 store.add_buddy("42", "900000001")
@@ -147,10 +193,10 @@ class ProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                store.remember_profile("4", "YFEP", "42")
-                store.remember_profile("4", "ACBP", "77")
+                _claim(store, "4", "YFEP", "42")
+                _claim(store, "4", "ACBP", "77")
                 store.update_profile("77", {"uniquenick": "fe77"})
-                store.remember_profile("4", "ACBP", "77")
+                _claim(store, "4", "ACBP", "77")
                 emblem = store.profile_for("4", "YFEP")
                 portrait = store.profile_for("4", "ACBP")
             finally:
@@ -159,13 +205,46 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(emblem.uniquenick, "fe42")
         self.assertEqual(portrait.uniquenick, "")
 
+    def test_moving_to_an_id_a_friend_list_already_has(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                _claim(store, "4", "YFEP", "42")
+                _claim(store, "5", "YFEP", "7")
+                for owner, friend in (("7", "42"), ("7", "99"), ("42", "7"), ("99", "7")):
+                    store.add_buddy(owner, friend)
+                store.add_buddy("42", "99")
+                moved = _claim(store, "4", "YFEP", "99")
+                lists = [store.list_buddies(owner) for owner in ("7", "99", "42")]
+            finally:
+                store.close()
+        self.assertEqual(moved, "99")
+        self.assertEqual(lists, [["99"], ["7"], []])
+
+    def test_a_store_reopens_after_the_stand_in_profile_moved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nds.sqlite"
+            store = PlayerStore(path)
+            _claim(store, "900000001", "YFEP", "5")
+            store.close()
+            with self.assertLogs("server.seed.fe11_loan_units", "WARNING") as logs:
+                reopened = PlayerStore(path)
+            try:
+                gone = reopened.profile_by_id("900000001")
+                unit = reopened.get_record("YFEP", "loan_unit", "5", "3:0")
+            finally:
+                reopened.close()
+        self.assertIsNone(gone)
+        self.assertIsNotNone(unit)
+        self.assertNotIn("900000001", "".join(logs.output))
+
 
 class RecordTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.store = PlayerStore(Path(self._tmp.name) / "nds.sqlite")
-        self.store.remember_profile("4", "YFEE", "42")
-        self.store.remember_profile("5", "YCOE", "7")
+        _claim(self.store, "4", "YFEE", "42")
+        _claim(self.store, "5", "YCOE", "7")
 
     def tearDown(self) -> None:
         self.store.close()
@@ -191,10 +270,33 @@ class RecordTests(unittest.TestCase):
         self.assertIsNone(self.store.get_record("YFEE", "loan_unit", "42", "0"))
         self.assertFalse(self.store.delete_record("YFEE", "loan_unit", "42", "0"))
 
+    def test_an_id_the_database_cannot_hold_is_not_found(self) -> None:
+        for bad in ("\u00b2", "9" * 19, "9" * 20):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.store.profile_for(bad, "YFEE"))
+                self.assertIsNone(self.store.profile_by_id(bad))
+                self.assertIsNone(self.store.get_record("YFEE", "loan_unit", bad, "0"))
+                self.assertFalse(self.store.delete_record("YFEE", "loan_unit", bad, "0"))
+                self.assertFalse(self.store.add_buddy("42", bad))
+                self.assertFalse(self.store.add_buddy(bad, "42"))
+                self.store.remove_buddy("42", bad)
+                self.store.remove_buddy(bad, "42")
+                self.assertEqual(self.store.list_buddies(bad), [])
+                self.store.update_profile(bad, {"lastname": "abel"})
+                with self.assertRaisesRegex(ValueError, "owner profile id is not a number"):
+                    self.store.put_record("YFEE", "loan_unit", bad, "0", "", b"unit")
+                unstored = self.store.claim_profile(bad, "YFEE", "", lambda _p, _c, nick: nick)
+                self.assertEqual((unstored.userid, unstored.profileid), (bad, ""))
+                asked = self.store.claim_profile("6", "YFEE", bad, lambda _p, _c, nick: nick)
+                self.assertNotEqual(asked.profileid, bad)
+
+    def test_a_profile_cannot_befriend_itself_under_another_spelling(self) -> None:
+        self.assertFalse(self.store.add_buddy("42", "042"))
+
     def test_the_mock_profile_offers_four_loan_units(self) -> None:
         fresh = PlayerStore(Path(self._tmp.name) / "catalog.sqlite")
         try:
-            fresh.remember_profile("4", "YFEP", "42")
+            _claim(fresh, "4", "YFEP", "42")
             fresh.put_record("YFEP", "loan_unit", "42", "0", "Abel", b"unit-a")
             unit = fresh.get_record("YFEP", "loan_unit", "900000001", "3:0")
             kept = fresh.get_record("YFEP", "loan_unit", "42", "0")

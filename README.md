@@ -1,6 +1,6 @@
 # nds-local
 
-Local server for a Nintendo DS game running in melonDS. The phone runs the game. A computer on the same Wi-Fi runs this server and answers the connection check, the account step, and the download. Each game is a catalog under `server/games/`. Another game is a new catalog beside the ones already there, not a change to DNS or HTTP.
+Local server for a Nintendo DS game running in melonDS. The phone runs the game. A computer on the same Wi-Fi runs this server and answers the connection check, the account step, and the download. Each game is a package under `server/games/`. Another game is a new package beside the ones already there, not a change to DNS or HTTP.
 
 Stand-in friend code: `103979215105`.
 
@@ -15,16 +15,21 @@ Run `./nds-utils.sh` and `./start.sh` from this directory.
 | Path | What it does |
 | --- | --- |
 | `nds-utils.sh` | With no arguments, prints the `./start.sh` line for the IPv4 the router has assigned right now. `./nds-utils.sh --down` undoes one database revision. `./nds-utils.sh -h` lists both. |
-| `start.sh` | Builds the image, then runs it. Publishes UDP 53, TCP 80, TCP 443, TCP 29900, and UDP 27900, and passes the console's address as `ANSWER_IP`. |
-| `docker/Dockerfile` | Two stages. The first compiles the proxy and signs the certificate. The second keeps Python, the proxy, and the signed certificate. `.dockerignore` stays at the project root, next to the build context. |
+| `start.sh` | Builds the image, then runs it. Publishes UDP 53, TCP 80, TCP 443, TCP 29900, TCP 29901, TCP 29920, and UDP 27900, and passes the console's address as `ANSWER_IP`. |
+| `docker/Dockerfile` | Two stages. The first compiles the proxy and signs the certificate. The second installs the dependencies listed in `server/pyproject.toml` and keeps Python, the proxy, and the signed certificate. `.dockerignore` stays at the project root, next to the build context. |
 | `docker/entrypoint.sh` | Starts `python3 -m server` inside the container. |
 | `server/` | The Python API: code, tests, and `pyproject.toml`. It does not open port 443 by itself. |
 | `server/net/dns.py` | Answers only names under `nintendowifi.net`, `nintendo.net`, and `gamespy.com`. Every other name is NXDOMAIN. |
 | `server/net/http.py` | Clear HTTP: `GET /` (connection check), `POST /ac` and `POST /pr` (account), `POST /download` (files). |
+| `server/net/listeners.py` | `TcpListener` and `UdpListener`: the thread and socket handling shared by the DNS, presence, search, availability, and player-data ports. |
 | `server/net/ssl_proxy.py` | Does not speak SSL. When the binary and the certificate exist, it starts `bin/ds_ssl_proxy` and stops that process when the server stops. |
-| `server/services/account/` | Account replies: create a user, log in, and say where the download service lives. Also answers GameSpy presence on TCP 29900 and the availability probe on UDP 27900. |
+| `server/services/account/` | The account step and the GameSpy ports around it. `nas.py` creates a user, logs in, and says where the download service lives. `sessions.py` keeps login tokens for 24 hours. `profiles.py` decides which profile id and nick a login gets. `presence.py` answers TCP 29900, `search.py` TCP 29901, and `available.py` UDP 27900. |
+| `server/services/gamespy.py` | The GameSpy backslash protocol shared by presence, search, and player data. |
+| `server/services/forms.py` | Form bodies and Nintendo base64. |
+| `server/services/gamestats.py` | Player records on TCP 29920. |
 | `server/services/downloads.py` | Turns one game's catalog into the `count`, `list`, and `contents` replies. |
-| `server/games/` | One package per game. Each package exposes `load_catalog()` and the files that catalog serves. |
+| `server/games/registry.py` | `Game`, `NickPolicy`, `GameRegistry`, and `load_games()`, which scans the game packages once at startup. |
+| `server/games/` | One package per game. Each package exposes `load_game()`, which returns a `Game`, and holds the files that game serves. |
 | `ssl/ds_ssl_proxy.c` | The port-443 program. It finishes SSLv3 and forwards the clear HTTP to Python's port 80. |
 | `ssl/build-proxy.sh` | Runs inside the image build. Downloads OpenSSL 1.0.2u, builds it, and links `bin/ds_ssl_proxy`. |
 | `certs/nwc.crt` | Public Nintendo CA certificate. It is versioned. The build uses it, with the local `certs/nwc.key`, to sign `server.key` and `server.chain.crt`, which stay inside the image. |
@@ -84,13 +89,13 @@ Two scripts in this directory. Run them from here.
 ./start.sh 192.168.1.243
 ```
 
-Run the `./start.sh` line that `./nds-utils.sh` prints. The script builds the image, then publishes UDP 53, TCP 80, TCP 443, TCP 29900, TCP 29920, and UDP 27900 from the container onto that machine and runs it in the foreground. The named volume `nds-local-data` keeps accounts, profiles, and player records at `/var/lib/nds-local/nds.sqlite`. Removing the container leaves that volume in place. On Windows, allow those ports inbound if the console is another device on the LAN.
+Run the `./start.sh` line that `./nds-utils.sh` prints. The script builds the image, then publishes UDP 53, TCP 80, TCP 443, TCP 29900, TCP 29901, TCP 29920, and UDP 27900 from the container onto that machine and runs it in the foreground. The named volume `nds-local-data` keeps accounts, profiles, and player records at `/var/lib/nds-local/nds.sqlite`. Removing the container leaves that volume in place. On Windows, allow those ports inbound if the console is another device on the LAN.
 
 Docker runs `ssl/build-proxy.sh` inside the build stage. That script downloads OpenSSL 1.0.2u, checks its SHA-256, builds it with SSLv2 and SSLv3 enabled, links `bin/ds_ssl_proxy`, and checks an SSLv3 handshake with RC4-SHA. The same stage then signs a certificate whose common name is `nas.nintendowifi.net`, using `certs/nwc.crt` and `certs/nwc.key`. The signed files stay in the image. A ready build tags `nds-local:latest`. Unchanged layers stay cached, so a second start does not compile OpenSSL again.
 
 A ready server prints `Listening. DNS 53, HTTP 80, SSL 443, presence 29900, search 29901, available 27900, gamestats 29920`. The line `SSL proxy listening` means the C program has port 443 open. Stop the server with `Ctrl+C`.
 
-TCP 29900 is the GameSpy presence login (`gpcm.gs.nintendowifi.net`). The console opens it after the account step returns. UDP 27900 answers the availability probe (`<game>.available.gs.nintendowifi.net`). TCP 29920 is the player-data store (`<game>.gamestats.gs.nintendowifi.net`), where a game uploads and downloads a record such as a loan unit. A missing probe reply only delays the console; a refused presence connection disconnects it.
+TCP 29900 is the GameSpy presence login (`gpcm.gs.nintendowifi.net`). The console opens it after the account step returns. TCP 29901 is the GameSpy profile search (`gpsp.gs.nintendowifi.net`), where the console asks for the nick of each friend. UDP 27900 answers the availability probe (`<game>.available.gs.nintendowifi.net`). TCP 29920 is the player-data store (`<game>.gamestats.gs.nintendowifi.net`), where a game uploads and downloads a record such as a loan unit. A missing probe reply only delays the console; a refused presence or search connection disconnects it.
 
 ## Tests
 
@@ -131,16 +136,26 @@ The log should move from DNS to `SSL handshake` and `HTTP POST /ac`.
 
 Add a package under `server/games/`, for example `server/games/other/`, with two things:
 
-1. `load_catalog()` in that package's `__init__.py`, returning a `GameCatalog`.
-2. The files that catalog reads, inside the same package.
+1. `load_game()` in that package's `__init__.py`, returning a `Game`.
+2. Any files the game serves, inside the same package.
 
-The server imports every such package on startup. DNS and the HTTP routes stay as they are. Names under `nintendowifi.net`, `nintendo.net`, and `gamespy.com` already resolve to the address passed to `./start.sh`. Rebuild the image after adding the package. A game that does not use `POST /download` needs its own handler. A catalog alone does not answer it.
+Every `Game` field is optional, and a game sets the ones it uses:
+
+| Field | What it is |
+| --- | --- |
+| `gamename` | The GameSpy name. `record_kind` and `friends` need it. |
+| `catalog` | A `GameCatalog` that answers `POST /download`. |
+| `record_kind` | The kind of record the game stores through TCP 29920. |
+| `friends` | True when a login receives the friend list. |
+| `nick` | A `NickPolicy`: the game code prefix and the nick prefix for the game's own nicks. |
+
+The server scans these packages once on startup. DNS and the HTTP routes stay as they are. Names under `nintendowifi.net`, `nintendo.net`, and `gamespy.com` already resolve to the address passed to `./start.sh`. Rebuild the image after adding the package. A game that does not use `POST /download` to fetch its data needs its own handler. A catalog alone does not answer it.
 
 ## Layout
 
 `server/` holds the Python API: the package, its tests, and `pyproject.toml`. Pydantic is the settings model. mypy and Ruff are configured in that file. `ssl/` and `certs/` stay at the project root because the image build needs them.
 
-The database layer lives in `server/db/`. `models.py` holds the tables, `session.py` opens the engine and runs Alembic, and `repository.py` reads and writes accounts, profiles, and records. `alembic.ini` at the project root points at `server/migrations/`. That folder is named `migrations` so it does not shadow the Alembic library. Opening the database migrates from code, up to `0001_initial`. A file created before Alembic is stamped at that revision so its rows stay. Seeds run after that migration. `seed/*.sql` inserts the stand-in profile, and `seed/fe11_loan_units.py` inserts the four loan units. Those rows are catalog data, so a later edit changes the seed and does not add a revision. `./nds-utils.sh --down` undoes the schema revision and drops the tables.
+The database layer lives in `server/db/`. `models.py` holds the tables, `session.py` opens the engine and runs Alembic, and `repository.py` reads and writes accounts, profiles, and records. Nothing in `server/db/` imports games or services; the caller passes in the rule that picks a nick. `alembic.ini` at the project root points at `server/migrations/`. That folder is named `migrations` so it does not shadow the Alembic library. Opening the database migrates from code, up to `0001_initial`. A file created before Alembic is stamped at that revision so its rows stay. Seeds run after that migration. `seed/*.sql` inserts the stand-in profile, and `seed/fe11_loan_units.py` inserts the four loan units. Those rows are catalog data, so a later edit changes the seed and does not add a revision. `./nds-utils.sh --down` undoes the schema revision and drops the tables.
 
 ```text
 nds-local/
@@ -167,13 +182,29 @@ nds-local/
       profile.sql           stand-in account and profile
       fe11_loan_units.py    four YFEP loan units
     net/
+      listeners.py          shared TCP and UDP listener
+      dns.py
+      http.py
+      ssl_proxy.py          starts and stops the C proxy
     services/
+      gamespy.py            GameSpy backslash protocol
+      forms.py              form bodies, Nintendo base64
       account/
+        nas.py              account step
+        sessions.py         login tokens
+        profiles.py         profile id and nick of a login
+        presence.py         TCP 29900
+        search.py           TCP 29901
+        available.py        UDP 27900
+      gamestats.py          TCP 29920
       downloads.py
     games/
+      registry.py           Game, NickPolicy, GameRegistry, load_games()
+      dq9/
+      fe11/
     tests/
   ssl/
   certs/
 ```
 
-From this directory, `python3 -m server` starts the API and `python3 -m unittest discover -s server/tests` runs the tests. From `server/`, `ruff check .` and `mypy --package server` use the tools declared in `pyproject.toml`. Docker copies `server/` into the runtime image and copies `ssl/` plus `certs/nwc.crt` and `certs/nwc.key` into the build stage.
+From this directory, `python3 -m server` starts the API and `python3 -m unittest discover -s server/tests` runs the tests. Each port has a flag: `--dns-port`, `--http-port`, `--ssl-port`, `--presence-port`, `--search-port`, `--available-port`, and `--gamestats-port`. Every default lives in `ServerConfig` in `server/config.py`. From `server/`, `ruff check .` and `mypy --package server` use the tools declared in `pyproject.toml`. Docker copies `server/` into the runtime image and copies `ssl/` plus `certs/nwc.crt` and `certs/nwc.key` into the build stage.

@@ -9,8 +9,8 @@ four seconds, then it continues anyway.
 from __future__ import annotations
 
 import logging
-import socket
-import threading
+
+from server.net.listeners import UdpListener
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,42 +32,21 @@ def availability_reply(packet: bytes) -> tuple[bytes, str] | None:
     return _REPLY, name
 
 
-class AvailableServer(threading.Thread):
-    """UDP listener. ``stop()`` closes the socket."""
+class AvailableServer(UdpListener):
+    """The availability probe port."""
+
+    label = "Available"
+    max_packet = 256
 
     def __init__(self, host: str, port: int) -> None:
-        super().__init__(name="available", daemon=True)
-        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.bind((host, port))
-        self._socket.settimeout(0.5)
-        self._stopped = threading.Event()
+        super().__init__("available", host, port)
 
-    @property
-    def address(self) -> tuple[str, int]:
-        host, port = self._socket.getsockname()
-        return host, port
-
-    def stop(self) -> None:
-        self._stopped.set()
-        self._socket.close()
-
-    def run(self) -> None:
-        while not self._stopped.is_set():
-            try:
-                packet, peer = self._socket.recvfrom(256)
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            parsed = availability_reply(packet)
-            if parsed is None:
-                LOGGER.debug("Available ignored %d bytes from %s", len(packet), peer[0])
-                continue
-            reply, name = parsed
-            LOGGER.info("Available %s", name)
-            LOGGER.debug("Available %s from %s", name, peer[0])
-            try:
-                self._socket.sendto(reply, peer)
-            except OSError:
-                return
+    def answer(self, packet: bytes, peer: str) -> bytes | None:
+        parsed = availability_reply(packet)
+        if parsed is None:
+            LOGGER.debug("Available ignored %d bytes from %s", len(packet), peer)
+            return None
+        reply, name = parsed
+        LOGGER.info("Available %s", name)
+        LOGGER.debug("Available %s from %s", name, peer)
+        return reply

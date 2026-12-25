@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 
 from server.db.repository import PlayerStore
-from server.services.account.presence import parse_messages
+from server.games import load_games
+from server.services.account.profiles import ProfileDirectory
 from server.services.account.search import SearchServer, others_reply
+from server.services.gamespy import parse_messages
 
 
 class OthersReplyTests(unittest.TestCase):
@@ -17,7 +19,7 @@ class OthersReplyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             players = PlayerStore(Path(tmp) / "nds.sqlite")
             try:
-                players.remember_profile("4", "YFEP", "42")
+                ProfileDirectory(players, load_games()).resolve("4", "YFEP", "42")
                 reply = others_reply(players, "900000001|42|0")
             finally:
                 players.close()
@@ -27,6 +29,18 @@ class OthersReplyTests(unittest.TestCase):
         self.assertIn("\\uniquenick\\fe900000001\\", text)
         self.assertNotIn("\\o\\0\\", text)
         self.assertTrue(text.endswith("\\oldone\\\\final\\"))
+
+    def test_ids_the_database_cannot_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            players = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                reply = others_reply(players, "\u00b2|" + "9" * 20 + "|900000001")
+            finally:
+                players.close()
+        text = reply.decode("ascii")
+        self.assertIn("\\o\\900000001\\uniquenick\\fe900000001\\", text)
+        self.assertIn("\\o\\" + "9" * 20 + "\\uniquenick\\\\", text)
+        self.assertEqual(text.count("\\o\\"), 2)
 
     def test_a_live_query_is_answered_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
