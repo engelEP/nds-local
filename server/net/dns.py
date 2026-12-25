@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import logging
 import socket
-import threading
 from collections.abc import Callable
+
+from server.net.listeners import UdpListener
 
 LOGGER = logging.getLogger(__name__)
 
 _QTYPE_A = 1
 _CLASS_IN = 1
 _POINTER_TO_QUESTION = b"\xc0\x0c"
-_MAX_PACKET = 512
 
 
 class DnsError(ValueError):
@@ -125,46 +125,20 @@ def build_response(query: bytes, resolve: Callable[[str], str | None]) -> bytes:
     return header + question + answer
 
 
-class DnsServer(threading.Thread):
-    """UDP listener. Stops when ``stop()`` closes the socket."""
+class DnsServer(UdpListener):
+    """The name server port."""
+
+    label = "DNS"
+    max_packet = 512
 
     def __init__(self, host: str, port: int, resolve: Callable[[str], str | None]) -> None:
-        super().__init__(name="dns", daemon=True)
+        super().__init__("dns", host, port)
         self._resolve = resolve
-        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.bind((host, port))
-        self._socket.settimeout(0.5)
-        self._stopped = threading.Event()
 
-    @property
-    def address(self) -> tuple[str, int]:
-        host, port = self._socket.getsockname()
-        return host, port
-
-    def stop(self) -> None:
-        self._stopped.set()
-        self._socket.close()
-
-    def run(self) -> None:
-        while not self._stopped.is_set():
-            try:
-                payload, peer = self._socket.recvfrom(_MAX_PACKET)
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            try:
-                reply = build_response(payload, self._resolve)
-            except DnsError as exc:
-                LOGGER.warning("DNS ignored a packet: %s", exc)
-                LOGGER.debug("DNS ignored a packet from %s", peer[0])
-                continue
-            except Exception:
-                LOGGER.debug("DNS failed to answer %s", peer[0])
-                LOGGER.exception("DNS failed to answer")
-                continue
-            try:
-                self._socket.sendto(reply, peer)
-            except OSError:
-                return
+    def answer(self, packet: bytes, peer: str) -> bytes | None:
+        try:
+            return build_response(packet, self._resolve)
+        except DnsError as exc:
+            LOGGER.warning("DNS ignored a packet: %s", exc)
+            LOGGER.debug("DNS ignored a packet from %s", peer)
+            return None

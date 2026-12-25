@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from server.db.repository import PlayerStore
 from server.services.account.nas import NasService
-from server.services.account.sessions import SessionStore, now_stamp, parse_form
+from server.services.account.sessions import SessionStore
+from server.services.forms import now_stamp, parse_form
 
 
 class NasTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.nas = NasService(SessionStore(), "dls1.nintendowifi.net")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        players = PlayerStore(Path(tmp.name) / "nds.sqlite")
+        self.addCleanup(players.close)
+        self.nas = NasService(SessionStore(), players, "dls1.nintendowifi.net")
 
     def test_account_then_login(self) -> None:
         status, body = self.nas.handle("/ac", {"action": "acctcreate"})
         fields = parse_form(body)
         self.assertEqual(status, 200)
         self.assertEqual(fields["returncd"], "002")
-        self.assertEqual(fields["userid"], "1")
+        self.assertEqual(fields["userid"], "900000002")
 
         status, body = self.nas.handle("/ac", {"action": "login", "userid": fields["userid"]})
         logged = parse_form(body)
@@ -43,7 +51,7 @@ class NasTests(unittest.TestCase):
 
 class StampTests(unittest.TestCase):
     def test_stamp_is_utc(self) -> None:
-        with patch("server.services.account.sessions.time.gmtime", return_value=time.gmtime(0)):
+        with patch("server.services.forms.time.gmtime", return_value=time.gmtime(0)):
             self.assertEqual(now_stamp(), "19700101000000")
 
 

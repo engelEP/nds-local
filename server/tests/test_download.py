@@ -98,9 +98,9 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(shop_week(float(epoch + 52 * week)), 0)
 
     def test_packaged_catalog_is_discovered_with_its_files(self) -> None:
-        from server.games import load_catalogs
+        from server.games import load_games
 
-        catalogs = load_catalogs()
+        catalogs = load_games().catalogs
         self.assertTrue(any("YDQE" in catalog.game_codes for catalog in catalogs))
         status, _headers, body = DownloadService(catalogs).handle(
             {"action": "count", "gamecd": "YDQE"}

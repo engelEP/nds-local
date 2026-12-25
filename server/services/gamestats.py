@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import logging
 import re
-import secrets
 import socket
-import threading
 import time
 
-from server.db.repository import PlayerStore
-from server.services.account.presence import profile_id
-from server.services.account.sessions import SessionStore
+from server.db.repository import PlayerStore, Profile
+from server.net.listeners import TcpListener
+from server.services.account.profiles import ProfileDirectory
+from server.services.account.sessions import LoginRecord, SessionStore
+from server.services.gamespy import new_sesskey, random_challenge
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,120 +27,175 @@ _FINAL = b"\\final\\"
 _DATA = b"\\data\\"
 _MAX_BUFFER = 512 * 1024
 _UNREGISTERED = "pd"
-_CHALLENGE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
-class GamestatsServer(threading.Thread):
-    """TCP listener. One thread per console. ``stop()`` closes the socket."""
+class GamestatsServer(TcpListener):
+    """The player-data port."""
+
+    label = "Gamestats"
+    idle_timeout = 180
 
     def __init__(
         self,
         host: str,
         port: int,
         players: PlayerStore,
+        profiles: ProfileDirectory,
         sessions: SessionStore,
-        kinds: dict[str, str],
+        record_kinds: dict[str, str],
     ) -> None:
-        super().__init__(name="gamestats", daemon=True)
-        self._players = players
-        self._sessions = sessions
-        self._kinds = kinds
-        self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.bind((host, port))
-        self._socket.listen(5)
-        self._socket.settimeout(0.5)
-        self._stopped = threading.Event()
+        super().__init__("gamestats", host, port)
+        self.players = players
+        self.profiles = profiles
+        self.sessions = sessions
+        self.record_kinds = record_kinds
 
-    @property
-    def address(self) -> tuple[str, int]:
-        host, port = self._socket.getsockname()
-        return host, port
+    def converse(self, conn: socket.socket, peer: str) -> None:
+        GamestatsConnection(self, conn, peer).run()
 
-    def stop(self) -> None:
-        self._stopped.set()
-        self._socket.close()
+
+class GamestatsConnection:
+    """One console: the game it named and the account it authenticated."""
+
+    def __init__(self, server: GamestatsServer, conn: socket.socket, peer: str) -> None:
+        self._server = server
+        self._conn = conn
+        self._peer = peer
+        self._pending = bytearray()
+        self._gamename = ""
+        self._login: LoginRecord | None = None
+        # Ids this console presented as its own, each with the profile it stands for.
+        self._own_pids: dict[str, str] = {}
 
     def run(self) -> None:
-        while not self._stopped.is_set():
-            try:
-                conn, peer = self._socket.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            worker = threading.Thread(
-                target=_serve_client,
-                args=(conn, peer[0], self._players, self._sessions, self._kinds),
-                name="gamestats-client",
-                daemon=True,
-            )
-            worker.start()
-
-
-def _serve_client(
-    conn: socket.socket,
-    peer: str,
-    players: PlayerStore,
-    sessions: SessionStore,
-    kinds: dict[str, str],
-) -> None:
-    gamename = ""
-    account_userid = ""
-    account_gamecd = ""
-    LOGGER.debug("Gamestats connected from %s", peer)
-    try:
-        conn.settimeout(180)
-        conn.sendall(challenge_packet())
-        pending = bytearray()
+        self._conn.sendall(challenge_packet())
         while True:
-            body = _next_body(conn, pending)
+            body = _next_body(self._conn, self._pending)
             if body is None:
                 return
             command, fields, payload = _split(body)
-            message_id = fields.get("id", "1")
-            if command == "auth":
-                gamename = fields.get("gamename", "")
-                LOGGER.debug("Gamestats auth from %s game=%s", peer, gamename or "?")
-                sesskey = str(secrets.randbelow(900000000) + 100000000)
-                conn.sendall(_text(f"\\sesskey\\{sesskey}\\id\\{message_id}"))
-                continue
-            if command == "authp":
-                account_userid, account_gamecd, profile = _authenticated_profile(
-                    players, sessions, fields, gamename
-                )
-                LOGGER.debug("Gamestats authp from %s profile=%s", peer, profile)
-                lid = fields.get("lid", "0")
-                conn.sendall(_text(f"\\pauthr\\{profile}\\lid\\{lid}"))
-                continue
-            if command == "setpd":
-                conn.sendall(
-                    _save(
-                        players,
-                        kinds,
-                        gamename,
-                        account_userid,
-                        account_gamecd,
-                        fields,
-                        payload,
-                    )
-                )
-                continue
-            if command == "getpd":
-                conn.sendall(_load(players, kinds, gamename, fields))
-                continue
-            LOGGER.info("Gamestats %s", command or "<missing>")
-            LOGGER.debug("Gamestats %s from %s %s", command or "<missing>", peer, _preview(body))
-    except TimeoutError:
-        LOGGER.debug("Gamestats closed %s: idle", peer)
-    except OSError as exc:
-        LOGGER.debug("Gamestats closed %s: %s", peer, exc.strerror or exc)
-    except Exception:
-        LOGGER.debug("Gamestats failed for %s", peer)
-        LOGGER.exception("Gamestats failed")
-    finally:
-        conn.close()
-        LOGGER.debug("Gamestats disconnected %s", peer)
+            match command:
+                case "auth":
+                    self._conn.sendall(self._auth(fields))
+                case "authp":
+                    self._conn.sendall(self._authp(fields))
+                case "setpd":
+                    self._conn.sendall(self._setpd(fields, payload))
+                case "getpd":
+                    self._conn.sendall(self._getpd(fields))
+                case _:
+                    self._unknown(command, body)
+
+    def _auth(self, fields: dict[str, str]) -> bytes:
+        self._gamename = fields.get("gamename", "")
+        LOGGER.debug("Gamestats auth from %s game=%s", self._peer, self._gamename or "?")
+        return _text(f"\\sesskey\\{new_sesskey()}\\id\\{fields.get('id', '1')}")
+
+    def _authp(self, fields: dict[str, str]) -> bytes:
+        self._login = self._server.sessions.recall(fields.get("authtoken", ""))
+        requested = fields.get("pid", "")
+        profileid = self._authp_profile_id(requested)
+        if self._login is not None and requested.isdecimal():
+            self._own_pids[requested] = profileid
+        LOGGER.debug("Gamestats authp from %s profile=%s", self._peer, profileid)
+        return _text(f"\\pauthr\\{profileid}\\lid\\{fields.get('lid', '0')}")
+
+    def _authp_profile_id(self, requested: str) -> str:
+        """The id to answer. A stored profile keeps its id, whatever was requested."""
+        login = self._login
+        if login is None:
+            if requested.isdecimal():
+                return requested
+            LOGGER.warning("Gamestats authp without a known account token")
+            return "0"
+        game = self._account_game(login)
+        profile = self._server.players.profile_for(login.userid, game)
+        if profile is None:
+            profile = self._server.profiles.resolve(login.userid, game, requested, login.gsbrcd)
+        return profile.profileid or "0"
+
+    def _account_game(self, login: LoginRecord) -> str:
+        """The game the account's profile is stored under."""
+        return login.gamecd or self._gamename or "gamestats"
+
+    def _owner(self, pid: str) -> Profile | None:
+        """The profile that holds the records asked for as ``pid``.
+
+        That is the profile stored under ``pid``, else the one ``pid`` stands for
+        when this console presented it as its own.
+        """
+        players = self._server.players
+        profile = players.profile_by_id(pid)
+        if profile is not None or pid not in self._own_pids:
+            return profile
+        return players.profile_by_id(self._own_pids[pid])
+
+    def _claim_owner(self, pid: str) -> Profile:
+        """The profile a save under an unknown ``pid`` goes to. No stored profile moves."""
+        login = self._login
+        if login is not None and login.userid:
+            userid, game, gsbrcd = login.userid, self._account_game(login), login.gsbrcd
+        else:
+            userid, game, gsbrcd = pid, self._gamename or "gamestats", ""
+        stored = self._server.players.profile_for(userid, game)
+        if stored is not None:
+            return stored
+        return self._server.profiles.resolve(userid, game, pid, gsbrcd)
+
+    def _record_kind(self) -> str:
+        return self._server.record_kinds.get(self._gamename, _UNREGISTERED)
+
+    def _setpd(self, fields: dict[str, str], payload: bytes) -> bytes:
+        pid = fields.get("pid", "")
+        lid = fields.get("lid", "0")
+        modified = int(time.time())
+        if not pid.isdecimal():
+            LOGGER.warning("Gamestats setpd without a profile id")
+            return _set_reply(False, lid, pid, modified)
+        players = self._server.players
+        owner = self._owner(pid) or self._claim_owner(pid)
+        kind = self._record_kind()
+        slot = _slot(fields)
+        payload = _without_trailing_nul(payload)
+        if fields.get("kv", "1") != "0":
+            previous = players.get_record(owner.gamecd, kind, owner.profileid, slot)
+            if previous is not None:
+                payload = _merge_pairs(_without_trailing_nul(previous.payload), payload)
+        try:
+            modified = players.put_record(owner.gamecd, kind, owner.profileid, slot, "", payload)
+        except ValueError as exc:
+            LOGGER.warning("Gamestats setpd rejected: %s", _rejection(exc))
+            LOGGER.debug("Gamestats setpd rejected: %s", exc)
+            return _set_reply(False, lid, pid, modified)
+        self._own_pids[pid] = owner.profileid
+        LOGGER.info("Gamestats setpd game=%s slot=%s (%d bytes)", owner.gamecd, slot, len(payload))
+        LOGGER.debug("Gamestats setpd profile=%s", pid)
+        return _set_reply(True, lid, pid, modified)
+
+    def _getpd(self, fields: dict[str, str]) -> bytes:
+        pid = fields.get("pid", "")
+        lid = fields.get("lid", "0")
+        keys = fields.get("keys", "")
+        slot = _slot(fields)
+        payload = b""
+        modified = 0
+        owner = self._owner(pid) if pid.isdecimal() else None
+        if owner is not None:
+            found = self._server.players.get_record(
+                owner.gamecd, self._record_kind(), owner.profileid, slot
+            )
+            if found is not None:
+                payload = _without_trailing_nul(found.payload)
+                modified = found.updated_at
+        payload = _filter_pairs(payload, keys)
+        LOGGER.info("Gamestats getpd slot=%s keys=%s (%d bytes)", slot, keys or "*", len(payload))
+        LOGGER.debug("Gamestats getpd profile=%s", pid or "?")
+        return _get_reply(lid, pid, modified, payload)
+
+    def _unknown(self, command: str, body: bytes) -> None:
+        name = command or "<missing>"
+        LOGGER.info("Gamestats %s", name)
+        LOGGER.debug("Gamestats %s from %s %s", name, self._peer, _preview(body))
 
 
 def xor_gamespy(data: bytes) -> bytes:
@@ -156,13 +211,13 @@ def encode_message(body: bytes) -> bytes:
 
 def challenge_packet() -> bytes:
     """38 bytes the console XOR-decodes before it looks for ``challenge``."""
-    token = "".join(secrets.choice(_CHALLENGE_ALPHABET) for _ in range(20))
+    token = random_challenge(20)
     plain = f"\\challenge\\{token}\\final\\".encode("ascii")
     return xor_gamespy(plain)
 
 
 def _text(body: str) -> bytes:
-    return encode_message(body.encode("ascii"))
+    return encode_message(body.encode("latin1"))
 
 
 def _next_body(conn: socket.socket, pending: bytearray) -> bytes | None:
@@ -179,8 +234,6 @@ def _next_body(conn: socket.socket, pending: bytearray) -> bytes | None:
             if length is not None:
                 end = data_at + len(_DATA) + length
                 if len(pending) < end and not _fill(conn, pending, end):
-                    return None
-                if len(pending) < end:
                     return None
                 if pending[end : end + len(_FINAL)] != _FINAL and len(pending) < end + len(_FINAL):
                     _fill(conn, pending, end + len(_FINAL))
@@ -219,7 +272,7 @@ def _declared_length(header: bytes) -> int | None:
         return None
     digits = []
     for char in text[at + len(marker) :]:
-        if not char.isdigit():
+        if not char.isdecimal():
             break
         digits.append(char)
     if not digits:
@@ -248,7 +301,7 @@ def _split(body: bytes) -> tuple[str, dict[str, str], bytes]:
     if rest:
         rest = rest[1:]
     fields = _fields(rest)
-    if fields.get("length", "").isdigit():
+    if fields.get("length", "").isdecimal():
         payload = payload[: int(fields["length"])]
     return command, fields, payload
 
@@ -273,118 +326,6 @@ def _fields(parts: list[str]) -> dict[str, str]:
         fields[name] = parts[index + 1]
         index += 2
     return fields
-
-
-def _save(
-    players: PlayerStore,
-    kinds: dict[str, str],
-    gamename: str,
-    account_userid: str,
-    account_gamecd: str,
-    fields: dict[str, str],
-    payload: bytes,
-) -> bytes:
-    pid = fields.get("pid", "")
-    lid = fields.get("lid", "0")
-    modified = int(time.time())
-    if not pid.isdigit():
-        LOGGER.warning("Gamestats setpd without a profile id")
-        return _set_reply(False, lid, pid, modified)
-    gamecd = _gamecd(players, pid, gamename, account_userid, account_gamecd)
-    payload = _without_trailing_nul(payload)
-    if fields.get("kv", "1") != "0":
-        previous = players.get_record(gamecd, _kind(kinds, gamename), pid, _slot(fields))
-        if previous is not None:
-            payload = _merge_pairs(_without_trailing_nul(previous.payload), payload)
-    try:
-        modified = players.put_record(
-            gamecd,
-            _kind(kinds, gamename),
-            pid,
-            _slot(fields),
-            "",
-            payload,
-        )
-    except ValueError as exc:
-        LOGGER.warning("Gamestats setpd rejected: %s", _rejection(exc))
-        LOGGER.debug("Gamestats setpd rejected: %s", exc)
-        return _set_reply(False, lid, pid, modified)
-    LOGGER.info("Gamestats setpd game=%s slot=%s (%d bytes)", gamecd, _slot(fields), len(payload))
-    LOGGER.debug("Gamestats setpd profile=%s", pid)
-    return _set_reply(True, lid, pid, modified)
-
-
-def _load(
-    players: PlayerStore,
-    kinds: dict[str, str],
-    gamename: str,
-    fields: dict[str, str],
-) -> bytes:
-    pid = fields.get("pid", "")
-    lid = fields.get("lid", "0")
-    payload = b""
-    modified = 0
-    if pid.isdigit():
-        profile = players.profile_by_id(pid)
-        gamecd = profile.gamecd if profile is not None else gamename
-        found = players.get_record(gamecd, _kind(kinds, gamename), pid, _slot(fields))
-        if found is not None:
-            payload = _without_trailing_nul(found.payload)
-            modified = found.updated_at
-    payload = _filter_pairs(payload, fields.get("keys", ""))
-    LOGGER.info(
-        "Gamestats getpd slot=%s keys=%s (%d bytes)",
-        _slot(fields),
-        fields.get("keys", "") or "*",
-        len(payload),
-    )
-    LOGGER.debug("Gamestats getpd profile=%s", pid or "?")
-    head = (
-        f"\\getpdr\\1\\lid\\{lid}\\pid\\{pid}\\mod\\{modified}\\length\\{len(payload)}\\data\\"
-    ).encode("ascii")
-    return encode_message(head + payload)
-
-
-def _gamecd(
-    players: PlayerStore,
-    pid: str,
-    gamename: str,
-    account_userid: str,
-    account_gamecd: str,
-) -> str:
-    profile = players.profile_by_id(pid)
-    if profile is not None:
-        return profile.gamecd
-    userid = account_userid or pid
-    name = account_gamecd or gamename or "gamestats"
-    players.remember_profile(userid, name, pid)
-    return name
-
-
-def _authenticated_profile(
-    players: PlayerStore,
-    sessions: SessionStore,
-    fields: dict[str, str],
-    gamename: str,
-) -> tuple[str, str, str]:
-    """The account behind the token, and the profile id to send back."""
-    record = sessions.recall(fields.get("authtoken", ""))
-    if record is None:
-        requested = fields.get("pid", "")
-        if requested.isdigit():
-            return "", "", requested
-        LOGGER.warning("Gamestats authp without a known account token")
-        return "", "", "0"
-    profile = players.profile_for(record.userid, record.gamecd)
-    if profile is not None:
-        return record.userid, record.gamecd, profile.profileid
-    chosen = profile_id(record.userid, fields.get("pid", ""))
-    players.remember_profile(record.userid, record.gamecd or gamename, chosen)
-    return record.userid, record.gamecd, chosen
-
-
-def _kind(kinds: dict[str, str], gamename: str) -> str:
-    return kinds.get(gamename, _UNREGISTERED)
 
 
 def _slot(fields: dict[str, str]) -> str:
@@ -466,6 +407,13 @@ def _set_reply(ok: bool, lid: str, pid: str, modified: int) -> bytes:
     flag = "1" if ok else "0"
     body = f"\\setpdr\\{flag}\\lid\\{lid}\\pid\\{pid}\\mod\\{modified}"
     return _text(body)
+
+
+def _get_reply(lid: str, pid: str, modified: int, payload: bytes) -> bytes:
+    head = (
+        f"\\getpdr\\1\\lid\\{lid}\\pid\\{pid}\\mod\\{modified}\\length\\{len(payload)}\\data\\"
+    ).encode("latin1")
+    return encode_message(head + payload)
 
 
 _SECRET_FIELD = re.compile(r"\\(authtoken|response|proof|password)\\[^\\]*")

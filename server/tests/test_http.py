@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import socket
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
+from server.db.repository import PlayerStore
 from server.net.http import build_http_server, content_length, safe_host
 from server.services.account.nas import NasService
-from server.services.account.sessions import (
-    SessionStore,
-    decode_form,
-    decode_nintendo,
-    encode_nintendo,
-)
+from server.services.account.sessions import SessionStore
 from server.services.downloads import DownloadService
+from server.services.forms import decode_form, decode_nintendo, encode_nintendo
 
 
 class HttpTests(unittest.TestCase):
     def setUp(self) -> None:
-        nas = NasService(SessionStore(), "dls1.nintendowifi.net")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        players = PlayerStore(Path(tmp.name) / "nds.sqlite")
+        self.addCleanup(players.close)
+        nas = NasService(SessionStore(), players, "dls1.nintendowifi.net")
         self.httpd = build_http_server("127.0.0.1", 0, nas, DownloadService([]))
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()

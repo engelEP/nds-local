@@ -13,18 +13,19 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from server.db.models import Account, Buddy, ProfileRow, RecordRow
 from server.db.session import open_engine
+from server.seed import apply_seeds
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,8 +33,16 @@ _MAX_PAYLOAD = 256 * 1024
 _MAX_LABEL = 128
 _MAX_KEY = 32
 _PROFILE_MAX = 0x7FFFFFFF
+_COLUMN_MAX = 2**63 - 1
 _PROFILE_FIELDS = ("firstname", "lastname", "nick", "uniquenick", "email", "partnerid")
 _T = TypeVar("_T")
+
+NickRule = Callable[[int | None, int, str], str]
+"""``(previous_id, chosen_id, current_nick)`` to the nick to store.
+
+A new profile row has ``previous_id`` None and an empty ``current_nick``. The rule
+runs inside the store's transaction, so it must not call the store.
+"""
 
 
 @dataclass(frozen=True)
@@ -68,8 +77,6 @@ class PlayerStore:
         self._engine = open_engine(database)
         self._sessions = sessionmaker(self._engine, expire_on_commit=False)
         try:
-            from server.seed import apply_seeds
-
             apply_seeds(self)
         except Exception:
             self._engine.dispose()
@@ -85,7 +92,7 @@ class PlayerStore:
 
         def run(session: Session) -> None:
             for statement in statements:
-                session.execute(_text(statement))
+                session.execute(text(statement))
 
         self._commit(run)
 
@@ -97,100 +104,62 @@ class PlayerStore:
                 select(Account.userid).order_by(Account.userid.desc()).limit(1)
             )
             userid = int(current or 0) + 1
+            if userid > _COLUMN_MAX:
+                userid = _free_userid(session)
             session.add(Account(userid=userid, created_at=int(time.time())))
             return str(userid)
 
         return self._commit(run)
 
     def profile_for(self, userid: str, gamecd: str) -> Profile | None:
-        if not userid.isdigit():
+        uid = _row_id(userid)
+        if uid is None:
             return None
 
         def run(session: Session) -> Profile | None:
-            row = session.scalar(
-                select(ProfileRow).where(
-                    ProfileRow.userid == int(userid),
-                    ProfileRow.gamecd == _key(gamecd),
-                )
-            )
+            row = _game_row(session, uid, _key(gamecd))
             return _profile(row) if row is not None else None
 
         return self._commit(run)
 
     def profile_by_id(self, profileid: str) -> Profile | None:
-        if not profileid.isdigit():
+        number = _row_id(profileid)
+        if number is None:
             return None
 
         def run(session: Session) -> Profile | None:
-            row = session.get(ProfileRow, int(profileid))
+            row = session.get(ProfileRow, number)
             return _profile(row) if row is not None else None
 
         return self._commit(run)
 
-    def remember_profile(self, userid: str, gamecd: str, profileid: str) -> str:
-        """Store the profile id for this game and return the id that was kept.
+    def claim_profile(
+        self,
+        userid: str,
+        gamecd: str,
+        requested: str,
+        nick_for: NickRule,
+    ) -> Profile:
+        """Settle this game's profile id and nick in one transaction.
 
-        An id that already belongs to another profile stays there. This game
-        keeps the id stored on its own row, or receives a free one when that
-        row does not exist yet.
+        A requested id that is free, or already on this row, is taken. Otherwise
+        the row keeps its id, or receives a free one when it does not exist yet.
+        Nothing is stored for a userid that is not a number.
         """
-        if not userid.isdigit():
-            return profileid
-        uid = int(userid)
         game = _key(gamecd)
-        requested = _requested_profile_id(profileid)
+        wanted = _requested_profile_id(requested)
+        uid = _row_id(userid)
+        if uid is None:
+            return _unstored_profile(userid, game, wanted, nick_for)
         now = int(time.time())
 
-        def run(session: Session) -> str:
+        def run(session: Session) -> Profile:
             _ensure_account(session, uid, now)
-            current = session.scalar(
-                select(ProfileRow).where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
-            )
-            chosen = requested
-            if chosen is not None:
-                owner = session.get(ProfileRow, chosen)
-                if owner is not None and (owner.userid != uid or owner.gamecd != game):
-                    LOGGER.warning("Profile id already belongs to another profile")
-                    LOGGER.debug(
-                        "Profile %s belongs to userid %s; keeping a different id for userid %s",
-                        chosen,
-                        owner.userid,
-                        uid,
-                    )
-                    chosen = None
-            if chosen is None:
-                if current is not None:
-                    chosen = int(current.profileid)
-                else:
-                    chosen = _unused_profile_id(session)
+            current = _game_row(session, uid, game)
+            chosen = _choose_profile_id(session, current, wanted, uid, game)
             if current is None:
-                session.add(
-                    ProfileRow(
-                        profileid=chosen,
-                        userid=uid,
-                        gamecd=game,
-                        uniquenick=_assigned_nick(game, chosen),
-                        lastname="",
-                        firstname="",
-                        nick="",
-                        email="",
-                        partnerid="",
-                        updated_at=now,
-                    )
-                )
-            else:
-                old = int(current.profileid)
-                values: dict[str, object] = {"profileid": chosen, "updated_at": now}
-                if old != chosen:
-                    _retarget_buddies(session, old, chosen)
-                if _nick_is_generated(game, old, current.uniquenick):
-                    values["uniquenick"] = _assigned_nick(game, chosen)
-                session.execute(
-                    update(ProfileRow)
-                    .where(ProfileRow.userid == uid, ProfileRow.gamecd == game)
-                    .values(**values)
-                )
-            return str(chosen)
+                return _insert_profile(session, uid, game, chosen, nick_for, now)
+            return _move_profile(session, current, chosen, nick_for, now)
 
         return self._commit(run)
 
@@ -198,11 +167,12 @@ class PlayerStore:
         chosen = {
             key: value for key, value in fields.items() if key in _PROFILE_FIELDS and value
         }
-        if not chosen or not profileid.isdigit():
+        number = _row_id(profileid)
+        if not chosen or number is None:
             return
 
         def run(session: Session) -> None:
-            row = session.get(ProfileRow, int(profileid))
+            row = session.get(ProfileRow, number)
             if row is None:
                 return
             for key, value in chosen.items():
@@ -222,7 +192,8 @@ class PlayerStore:
     ) -> int:
         if len(payload) > _MAX_PAYLOAD:
             raise ValueError(f"record is larger than {_MAX_PAYLOAD} bytes")
-        if not owner_profileid.isdigit():
+        owner = _row_id(owner_profileid)
+        if owner is None:
             raise ValueError("owner profile id is not a number")
         game = _key(gamecd)
         record_kind = _key(kind)
@@ -235,7 +206,7 @@ class PlayerStore:
             statement = insert_row(RecordRow).values(
                 gamecd=game,
                 kind=record_kind,
-                owner_profileid=int(owner_profileid),
+                owner_profileid=owner,
                 slot=_key(slot, limit=64),
                 label=_key(label, limit=_MAX_LABEL),
                 payload=payload,
@@ -270,35 +241,23 @@ class PlayerStore:
         return self._commit(run)
 
     def get_record(self, gamecd: str, kind: str, owner_profileid: str, slot: str) -> Record | None:
-        if not owner_profileid.isdigit():
+        owner = _row_id(owner_profileid)
+        if owner is None:
             return None
 
         def run(session: Session) -> Record | None:
-            row = session.scalar(
-                select(RecordRow).where(
-                    RecordRow.gamecd == _key(gamecd),
-                    RecordRow.kind == _key(kind),
-                    RecordRow.owner_profileid == int(owner_profileid),
-                    RecordRow.slot == _key(slot, limit=64),
-                )
-            )
+            row = _find_record(session, gamecd, kind, owner, slot)
             return _record(row) if row is not None else None
 
         return self._commit(run)
 
     def delete_record(self, gamecd: str, kind: str, owner_profileid: str, slot: str) -> bool:
-        if not owner_profileid.isdigit():
+        owner = _row_id(owner_profileid)
+        if owner is None:
             return False
 
         def run(session: Session) -> bool:
-            row = session.scalar(
-                select(RecordRow).where(
-                    RecordRow.gamecd == _key(gamecd),
-                    RecordRow.kind == _key(kind),
-                    RecordRow.owner_profileid == int(owner_profileid),
-                    RecordRow.slot == _key(slot, limit=64),
-                )
-            )
+            row = _find_record(session, gamecd, kind, owner, slot)
             if row is None:
                 return False
             session.delete(row)
@@ -311,15 +270,16 @@ class PlayerStore:
 
         A friend whose profile already belongs to another game is refused.
         """
-        if not owner.isdigit() or not friend.isdigit() or owner == friend:
+        owner_id, friend_id = _row_id(owner), _row_id(friend)
+        if owner_id is None or friend_id is None or owner_id == friend_id:
             return False
 
         def run(session: Session) -> bool:
-            if _other_game(session, int(owner), int(friend)):
+            if _other_game(session, owner_id, friend_id):
                 return False
             statement = _dialect_insert(session)(Buddy).values(
-                owner_profileid=int(owner),
-                friend_profileid=int(friend),
+                owner_profileid=owner_id,
+                friend_profileid=friend_id,
             )
             session.execute(
                 statement.on_conflict_do_nothing(
@@ -331,22 +291,23 @@ class PlayerStore:
         return self._commit(run)
 
     def remove_buddy(self, owner: str, friend: str) -> None:
-        if not owner.isdigit() or not friend.isdigit():
+        owner_id, friend_id = _row_id(owner), _row_id(friend)
+        if owner_id is None or friend_id is None:
             return
 
         def run(session: Session) -> None:
-            row = session.get(Buddy, (int(owner), int(friend)))
+            row = session.get(Buddy, (owner_id, friend_id))
             if row is not None:
                 session.delete(row)
 
         self._commit(run)
 
     def list_buddies(self, owner: str) -> list[str]:
-        if not owner.isdigit():
+        owner_id = _row_id(owner)
+        if owner_id is None:
             return []
 
         def run(session: Session) -> list[str]:
-            owner_id = int(owner)
             rows = session.scalars(
                 select(Buddy.friend_profileid)
                 .where(Buddy.owner_profileid == owner_id)
@@ -366,6 +327,21 @@ class PlayerStore:
                 return work(session)
 
 
+def _free_userid(session: Session) -> int:
+    """The lowest free userid after an existing one, for when the maximum is taken."""
+    taken = aliased(Account)
+    free = session.scalar(
+        select(Account.userid + 1)
+        .where(
+            Account.userid < _COLUMN_MAX,
+            ~select(taken.userid).where(taken.userid == Account.userid + 1).exists(),
+        )
+        .order_by(Account.userid)
+        .limit(1)
+    )
+    return int(free or 1)
+
+
 def _other_game(session: Session, owner: int, friend: int) -> bool:
     """True when both profiles exist and they belong to different games."""
     owner_row = session.get(ProfileRow, owner)
@@ -377,18 +353,114 @@ def _other_game(session: Session, owner: int, friend: int) -> bool:
     )
 
 
-def _assigned_nick(gamecd: str, profileid: int) -> str:
-    """The nick this game gives its profile. Empty when the game does not assign one."""
-    from server.games import profile_nick
+def _game_row(session: Session, userid: int, game: str) -> ProfileRow | None:
+    return session.scalar(
+        select(ProfileRow).where(ProfileRow.userid == userid, ProfileRow.gamecd == game)
+    )
 
-    return _key(profile_nick(gamecd, str(profileid)), limit=32)
+
+def _choose_profile_id(
+    session: Session,
+    current: ProfileRow | None,
+    requested: int | None,
+    userid: int,
+    game: str,
+) -> int:
+    """The requested id when this row may hold it, else the stored or a free one."""
+    if requested is not None:
+        owner = session.get(ProfileRow, requested)
+        if owner is None or (owner.userid == userid and owner.gamecd == game):
+            return requested
+        LOGGER.warning("Profile id already belongs to another profile")
+        LOGGER.debug(
+            "Profile %s belongs to userid %s; keeping a different id for userid %s",
+            requested,
+            owner.userid,
+            userid,
+        )
+    if current is not None:
+        return int(current.profileid)
+    return _unused_profile_id(session)
 
 
-def _nick_is_generated(gamecd: str, profileid: int, current: str) -> bool:
-    """True when the stored nick is blank or still a nick generated for a game."""
-    from server.games import generated_nick
+def _insert_profile(
+    session: Session,
+    userid: int,
+    game: str,
+    profileid: int,
+    nick_for: NickRule,
+    now: int,
+) -> Profile:
+    row = ProfileRow(
+        profileid=profileid,
+        userid=userid,
+        gamecd=game,
+        uniquenick=nick_for(None, profileid, ""),
+        lastname="",
+        firstname="",
+        nick="",
+        email="",
+        partnerid="",
+        updated_at=now,
+    )
+    session.add(row)
+    return _profile(row)
 
-    return generated_nick(gamecd, str(profileid), current)
+
+def _move_profile(
+    session: Session,
+    current: ProfileRow,
+    profileid: int,
+    nick_for: NickRule,
+    now: int,
+) -> Profile:
+    """Give an existing row its id and nick. Friend links follow a moved id."""
+    stored = _profile(current)
+    old = int(current.profileid)
+    if old != profileid:
+        _retarget_buddies(session, old, profileid)
+    nick = nick_for(old, profileid, stored.uniquenick)
+    values: dict[str, object] = {"profileid": profileid, "updated_at": now}
+    if nick != stored.uniquenick:
+        values["uniquenick"] = nick
+    session.execute(
+        update(ProfileRow)
+        .where(ProfileRow.userid == current.userid, ProfileRow.gamecd == current.gamecd)
+        .values(**values)
+    )
+    return replace(stored, profileid=str(profileid), uniquenick=nick)
+
+
+def _unstored_profile(userid: str, game: str, requested: int | None, nick_for: NickRule) -> Profile:
+    """The answer for a userid the database cannot hold."""
+    return Profile(
+        profileid="" if requested is None else str(requested),
+        userid=userid,
+        gamecd=game,
+        uniquenick="" if requested is None else nick_for(None, requested, ""),
+        lastname="",
+        firstname="",
+        nick="",
+        email="",
+        partnerid="",
+    )
+
+
+def _find_record(
+    session: Session,
+    gamecd: str,
+    kind: str,
+    owner: int,
+    slot: str,
+) -> RecordRow | None:
+    return session.scalar(
+        select(RecordRow).where(
+            RecordRow.gamecd == _key(gamecd),
+            RecordRow.kind == _key(kind),
+            RecordRow.owner_profileid == owner,
+            RecordRow.slot == _key(slot, limit=64),
+        )
+    )
 
 
 def _ensure_account(session: Session, userid: int, now: int) -> None:
@@ -411,20 +483,32 @@ def _retarget_buddies(session: Session, old: int, new: int) -> None:
     for row in rows:
         session.delete(row)
     session.flush()
-    seen: set[tuple[int, int]] = set()
     for owner, friend in pairs:
-        if owner == friend or (owner, friend) in seen:
+        if owner == friend:
             continue
-        seen.add((owner, friend))
-        session.add(Buddy(owner_profileid=owner, friend_profileid=friend))
+        statement = _dialect_insert(session)(Buddy).values(
+            owner_profileid=owner,
+            friend_profileid=friend,
+        )
+        session.execute(
+            statement.on_conflict_do_nothing(
+                index_elements=["owner_profileid", "friend_profileid"]
+            )
+        )
+
+
+def _row_id(text: str) -> int | None:
+    """The number, when ``text`` is one a signed 64-bit column can hold."""
+    if not text.isdecimal() or len(text) > 19:
+        return None
+    value = int(text)
+    return value if value <= _COLUMN_MAX else None
 
 
 def _requested_profile_id(profileid: str) -> int | None:
     """The id the console sent, when it fits in the range the console stores."""
-    if not profileid.isdigit():
-        return None
-    value = int(profileid)
-    if 1 <= value <= _PROFILE_MAX:
+    value = _row_id(profileid)
+    if value is not None and 1 <= value <= _PROFILE_MAX:
         return value
     return None
 
@@ -445,12 +529,6 @@ def _dialect_insert(session: Session) -> Any:
     if session.get_bind().dialect.name == "postgresql":
         return postgres_insert
     return sqlite_insert
-
-
-def _text(statement: str):
-    from sqlalchemy import text
-
-    return text(statement)
 
 
 def _statements(script: str) -> list[str]:
