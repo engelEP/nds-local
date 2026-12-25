@@ -12,18 +12,27 @@ import hashlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, delete, false, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, sessionmaker
+from sqlalchemy.sql import ColumnElement
 
-from server.db.models import Account, Buddy, ProfileRow, RecordRow
+from server.db.models import (
+    COLUMN_MAX,
+    PROFILE_MAX,
+    Account,
+    Buddy,
+    ProfileRow,
+    RecordRow,
+    Setting,
+)
 from server.db.session import open_engine
 from server.seed import apply_seeds
 
@@ -32,9 +41,8 @@ LOGGER = logging.getLogger(__name__)
 _MAX_PAYLOAD = 256 * 1024
 _MAX_LABEL = 128
 _MAX_KEY = 32
-_PROFILE_MAX = 0x7FFFFFFF
-_COLUMN_MAX = 2**63 - 1
 _PROFILE_FIELDS = ("firstname", "lastname", "nick", "uniquenick", "email", "partnerid")
+_DELETED_USERID = "deleted_userid"
 _T = TypeVar("_T")
 
 NickRule = Callable[[int | None, int, str], str]
@@ -69,6 +77,43 @@ class Record:
     updated_at: int = 0
 
 
+@dataclass(frozen=True)
+class ProfileSummary:
+    """A profile with what an overview shows about it."""
+
+    profile: Profile
+    updated_at: int
+    friend_count: int
+    record_count: int
+    account_label: str
+    account_created_at: int
+
+
+@dataclass(frozen=True)
+class AccountSummary:
+    userid: str
+    label: str
+    created_at: int
+    profiles: tuple[ProfileSummary, ...]
+
+
+@dataclass(frozen=True)
+class ProfilePage:
+    """Some profiles in order, whether others follow, and how many there are in all."""
+
+    profiles: tuple[ProfileSummary, ...]
+    more: bool
+    total: int
+
+
+@dataclass(frozen=True)
+class StoreCounts:
+    accounts: int
+    profiles: int
+    records: int
+    friends: int
+
+
 class PlayerStore:
     """One database. A lock covers every transaction."""
 
@@ -97,14 +142,18 @@ class PlayerStore:
         self._commit(run)
 
     def create_account(self) -> str:
-        """The next userid. Reopening the database continues the sequence."""
+        """The next userid. Reopening the database continues the sequence.
+
+        The userid of a deleted account is not given out again: the console that
+        had it still sends it.
+        """
 
         def run(session: Session) -> str:
             current = session.scalar(
                 select(Account.userid).order_by(Account.userid.desc()).limit(1)
             )
-            userid = int(current or 0) + 1
-            if userid > _COLUMN_MAX:
+            userid = max(int(current or 0), _deleted_userid(session)) + 1
+            if userid > COLUMN_MAX:
                 userid = _free_userid(session)
             session.add(Account(userid=userid, created_at=int(time.time())))
             return str(userid)
@@ -164,20 +213,193 @@ class PlayerStore:
         return self._commit(run)
 
     def update_profile(self, profileid: str, fields: dict[str, str]) -> None:
-        chosen = {
-            key: value for key, value in fields.items() if key in _PROFILE_FIELDS and value
-        }
-        number = _row_id(profileid)
-        if not chosen or number is None:
-            return
+        """Store the fields that carry a value. The console sends blanks it means to skip."""
+        chosen = {key: value for key, value in fields.items() if value}
+        if chosen:
+            self._write_profile(profileid, chosen)
 
-        def run(session: Session) -> None:
+    def edit_profile(self, profileid: str, fields: dict[str, str]) -> bool:
+        """Store the fields as given, blanks included. False when there is no such profile."""
+        return self._write_profile(profileid, fields)
+
+    def _write_profile(self, profileid: str, fields: dict[str, str]) -> bool:
+        chosen = {key: value for key, value in fields.items() if key in _PROFILE_FIELDS}
+        number = _row_id(profileid)
+        if number is None:
+            return False
+
+        def run(session: Session) -> bool:
             row = session.get(ProfileRow, number)
             if row is None:
-                return
+                return False
             for key, value in chosen.items():
                 setattr(row, key, value)
-            row.updated_at = int(time.time())
+            if chosen:
+                row.updated_at = int(time.time())
+            return True
+
+        return self._commit(run)
+
+    def profiles_page(
+        self,
+        limit: int,
+        after: tuple[int, int] | None,
+        last_profileid: str,
+        prefixes: Sequence[str] | None,
+        excluded: Sequence[str] = (),
+    ) -> ProfilePage:
+        """Up to ``limit`` profiles of some game codes, newest account first.
+
+        A code is wanted when it starts with one of ``prefixes`` (None: any code)
+        and with none of ``excluded``. ``last_profileid`` comes after all others.
+        ``after`` is the ``(account created_at, profileid)`` of the profile before
+        the first one wanted. That profile need not exist any more. It must not be
+        ``last_profileid``.
+        """
+        last = _row_id(last_profileid)
+        is_last = ProfileRow.profileid == (-1 if last is None else last)
+        wanted = _code_conditions(prefixes, excluded)
+        query = (
+            select(ProfileRow.profileid)
+            .join(Account, Account.userid == ProfileRow.userid)
+            .where(*wanted)
+            .order_by(is_last, Account.created_at.desc(), ProfileRow.profileid.desc())
+            .limit(limit + 1)
+        )
+        if after is not None:
+            created_at, profileid = after
+            query = query.where(
+                or_(
+                    is_last,
+                    Account.created_at < created_at,
+                    and_(Account.created_at == created_at, ProfileRow.profileid < profileid),
+                )
+            )
+
+        def run(session: Session) -> ProfilePage:
+            ids = [int(found) for found in session.scalars(query)]
+            summaries = {
+                int(item.profile.profileid): item
+                for item in _profile_summaries(session, ProfileRow.profileid.in_(ids[:limit]))
+            }
+            total = session.scalar(select(func.count()).select_from(ProfileRow).where(*wanted))
+            return ProfilePage(
+                profiles=tuple(summaries[found] for found in ids[:limit]),
+                more=len(ids) > limit,
+                total=total or 0,
+            )
+
+        return self._commit(run)
+
+    def account(self, userid: str) -> AccountSummary | None:
+        uid = _row_id(userid)
+        if uid is None:
+            return None
+
+        def run(session: Session) -> AccountSummary | None:
+            row = session.get(Account, uid)
+            return _account_summaries(session, [row])[0] if row is not None else None
+
+        return self._commit(run)
+
+    def profile_summary(self, profileid: str) -> ProfileSummary | None:
+        number = _row_id(profileid)
+        if number is None:
+            return None
+
+        def run(session: Session) -> ProfileSummary | None:
+            found = _profile_summaries(session, ProfileRow.profileid == number)
+            return found[0] if found else None
+
+        return self._commit(run)
+
+    def set_account_label(self, userid: str, label: str) -> bool:
+        uid = _row_id(userid)
+        if uid is None:
+            return False
+
+        def run(session: Session) -> bool:
+            row = session.get(Account, uid)
+            if row is None:
+                return False
+            row.label = label
+            return True
+
+        return self._commit(run)
+
+    def delete_profile(self, profileid: str) -> bool:
+        """Remove a profile, its records, and every friend link that names it."""
+        number = _row_id(profileid)
+        if number is None:
+            return False
+
+        def run(session: Session) -> bool:
+            if session.get(ProfileRow, number) is None:
+                return False
+            _delete_profile(session, number)
+            return True
+
+        return self._commit(run)
+
+    def delete_account(self, userid: str) -> bool:
+        """Remove an account and all of its profiles, as ``delete_profile`` does."""
+        uid = _row_id(userid)
+        if uid is None:
+            return False
+
+        def run(session: Session) -> bool:
+            row = session.get(Account, uid)
+            if row is None:
+                return False
+            owned = session.scalars(
+                select(ProfileRow.profileid).where(ProfileRow.userid == uid)
+            ).all()
+            for profileid in owned:
+                _delete_profile(session, int(profileid))
+            session.delete(row)
+            highest = max(uid, _deleted_userid(session))
+            _put_setting(session, _DELETED_USERID, str(highest))
+            return True
+
+        return self._commit(run)
+
+    def counts(self) -> StoreCounts:
+        def run(session: Session) -> StoreCounts:
+            accounts, profiles, records, friends = (
+                session.scalar(select(func.count()).select_from(table)) or 0
+                for table in (Account, ProfileRow, RecordRow, Buddy)
+            )
+            return StoreCounts(accounts, profiles, records, friends)
+
+        return self._commit(run)
+
+    def profile_counts(self) -> dict[str, int]:
+        """How many profiles each game code has."""
+
+        def run(session: Session) -> dict[str, int]:
+            rows = session.execute(
+                select(ProfileRow.gamecd, func.count()).group_by(ProfileRow.gamecd)
+            )
+            return {gamecd: count for gamecd, count in rows}
+
+        return self._commit(run)
+
+    def get_setting(self, key: str) -> str | None:
+        def run(session: Session) -> str | None:
+            row = session.get(Setting, key)
+            return row.value if row is not None else None
+
+        return self._commit(run)
+
+    def set_setting(self, key: str, value: str) -> None:
+        def run(session: Session) -> None:
+            _put_setting(session, key, value)
+
+        self._commit(run)
+
+    def delete_setting(self, key: str) -> None:
+        def run(session: Session) -> None:
+            session.execute(delete(Setting).where(Setting.key == key))
 
         self._commit(run)
 
@@ -327,13 +549,120 @@ class PlayerStore:
                 return work(session)
 
 
+def _account_summaries(session: Session, rows: Sequence[Account]) -> list[AccountSummary]:
+    """These accounts, in the order given, with their profiles."""
+    owned: dict[str, list[ProfileSummary]] = {}
+    wanted = ProfileRow.userid.in_([row.userid for row in rows])
+    for summary in _profile_summaries(session, wanted):
+        owned.setdefault(summary.profile.userid, []).append(summary)
+    return [
+        AccountSummary(
+            userid=str(row.userid),
+            label=row.label,
+            created_at=int(row.created_at),
+            profiles=tuple(owned.get(str(row.userid), ())),
+        )
+        for row in rows
+    ]
+
+
+def _profile_summaries(
+    session: Session, *conditions: ColumnElement[bool]
+) -> list[ProfileSummary]:
+    """The matching profiles. Friends are counted the way ``list_buddies`` lists them."""
+    friend = aliased(ProfileRow)
+    friends: dict[int, int] = {
+        owner: count
+        for owner, count in session.execute(
+            select(Buddy.owner_profileid, func.count())
+            .join(ProfileRow, ProfileRow.profileid == Buddy.owner_profileid)
+            .outerjoin(friend, friend.profileid == Buddy.friend_profileid)
+            .where(
+                or_(friend.profileid.is_(None), friend.gamecd == ProfileRow.gamecd),
+                *conditions,
+            )
+            .group_by(Buddy.owner_profileid)
+        )
+    }
+    records: dict[int, int] = {
+        owner: count
+        for owner, count in session.execute(
+            select(RecordRow.owner_profileid, func.count())
+            .join(ProfileRow, ProfileRow.profileid == RecordRow.owner_profileid)
+            .where(*conditions)
+            .group_by(RecordRow.owner_profileid)
+        )
+    }
+    rows = session.execute(
+        select(ProfileRow, Account.label, Account.created_at)
+        .join(Account, Account.userid == ProfileRow.userid)
+        .where(*conditions)
+        .order_by(ProfileRow.userid, ProfileRow.gamecd)
+    )
+    return [
+        ProfileSummary(
+            profile=_profile(row),
+            updated_at=int(row.updated_at),
+            friend_count=friends.get(row.profileid, 0),
+            record_count=records.get(row.profileid, 0),
+            account_label=label,
+            account_created_at=int(created_at),
+        )
+        for row, label, created_at in rows
+    ]
+
+
+def _code_conditions(
+    prefixes: Sequence[str] | None, excluded: Sequence[str]
+) -> list[ColumnElement[bool]]:
+    """What ``str.startswith`` says of a game code, in SQL.
+
+    ``substr`` compares case and takes every character literally on SQLite and
+    PostgreSQL. ``LIKE`` ignores case on SQLite and reads ``%`` and ``_``.
+    """
+
+    def starts(prefix: str) -> ColumnElement[bool]:
+        return func.substr(ProfileRow.gamecd, 1, len(prefix)) == prefix
+
+    conditions = [not_(starts(prefix)) for prefix in excluded]
+    if prefixes is not None:
+        conditions.append(or_(false(), *(starts(prefix) for prefix in prefixes)))
+    return conditions
+
+
+def _delete_profile(session: Session, profileid: int) -> None:
+    """Records first: they hold a foreign key to the profile."""
+    session.execute(delete(RecordRow).where(RecordRow.owner_profileid == profileid))
+    session.execute(
+        delete(Buddy).where(
+            or_(Buddy.owner_profileid == profileid, Buddy.friend_profileid == profileid)
+        )
+    )
+    session.execute(delete(ProfileRow).where(ProfileRow.profileid == profileid))
+
+
+def _deleted_userid(session: Session) -> int:
+    """The highest userid an account was deleted under, or 0."""
+    row = session.get(Setting, _DELETED_USERID)
+    return (_row_id(row.value) or 0) if row is not None else 0
+
+
+def _put_setting(session: Session, key: str, value: str) -> None:
+    statement = _dialect_insert(session)(Setting).values(key=key, value=value)
+    session.execute(
+        statement.on_conflict_do_update(
+            index_elements=["key"], set_={"value": statement.excluded.value}
+        )
+    )
+
+
 def _free_userid(session: Session) -> int:
     """The lowest free userid after an existing one, for when the maximum is taken."""
     taken = aliased(Account)
     free = session.scalar(
         select(Account.userid + 1)
         .where(
-            Account.userid < _COLUMN_MAX,
+            Account.userid < COLUMN_MAX,
             ~select(taken.userid).where(taken.userid == Account.userid + 1).exists(),
         )
         .order_by(Account.userid)
@@ -499,16 +828,16 @@ def _retarget_buddies(session: Session, old: int, new: int) -> None:
 
 def _row_id(text: str) -> int | None:
     """The number, when ``text`` is one a signed 64-bit column can hold."""
-    if not text.isdecimal() or len(text) > 19:
+    if not text.isascii() or not text.isdecimal() or len(text) > 19:
         return None
     value = int(text)
-    return value if value <= _COLUMN_MAX else None
+    return value if value <= COLUMN_MAX else None
 
 
 def _requested_profile_id(profileid: str) -> int | None:
     """The id the console sent, when it fits in the range the console stores."""
     value = _row_id(profileid)
-    if value is not None and 1 <= value <= _PROFILE_MAX:
+    if value is not None and 1 <= value <= PROFILE_MAX:
         return value
     return None
 
@@ -516,12 +845,12 @@ def _requested_profile_id(profileid: str) -> int | None:
 def _unused_profile_id(session: Session) -> int:
     """A profile id in the range the console can store, not used yet."""
     seed = int.from_bytes(hashlib.md5(str(time.time_ns()).encode()).digest()[:4], "big")
-    candidate = seed & _PROFILE_MAX or 1
+    candidate = seed & PROFILE_MAX or 1
     for _ in range(1024):
         taken = session.get(ProfileRow, candidate)
         if taken is None:
             return candidate
-        candidate = candidate + 1 if candidate < _PROFILE_MAX else 1
+        candidate = candidate + 1 if candidate < PROFILE_MAX else 1
     raise ValueError("no free profile id")
 
 

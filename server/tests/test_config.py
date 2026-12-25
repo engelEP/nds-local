@@ -87,6 +87,7 @@ PORT_FLAGS = (
     "--search-port",
     "--available-port",
     "--gamestats-port",
+    "--admin-port",
 )
 
 
@@ -113,6 +114,7 @@ class ParseArgsTests(unittest.TestCase):
         config = parse_args(
             ["--bind", "0.0.0.0", "--answer-ip", "192.0.2.1", "--cert", "a.crt"]
             + ["--key", "a.key", "--ssl-proxy", "proxy", "--down", "--database", "x.sqlite"]
+            + ["--admin-bind", "0.0.0.0"]
         )
         self.assertEqual(
             config,
@@ -124,6 +126,7 @@ class ParseArgsTests(unittest.TestCase):
                 ssl_proxy=Path("proxy"),
                 down=True,
                 database="x.sqlite",
+                admin_host="0.0.0.0",
             ),
         )
 
@@ -142,7 +145,7 @@ class ParseArgsTests(unittest.TestCase):
                 self.assertIn("argument --dns-port: invalid int value", message)
 
     def test_address_must_be_ipv4(self) -> None:
-        for flag in ("--bind", "--answer-ip"):
+        for flag in ("--bind", "--answer-ip", "--admin-bind"):
             with self.subTest(flag=flag):
                 message = self._rejected([flag, "localhost"])
                 self.assertIn(f"argument {flag}:", message)

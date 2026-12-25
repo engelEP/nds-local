@@ -8,12 +8,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from server.seed import SAMPLE_PROFILEID
+
 if TYPE_CHECKING:
     from server.db.repository import PlayerStore
 
 LOGGER = logging.getLogger(__name__)
 
-PROFILEID = "900000001"
 GAMECD = "YFEP"
 KIND = "loan_unit"
 SLOT = "3:0"
@@ -60,11 +61,11 @@ PAYLOAD = bytes.fromhex(
 
 
 def apply(store: PlayerStore) -> None:
-    """Install the four units on profile 900000001. A matching row is left as it is."""
-    current = store.get_record(GAMECD, KIND, PROFILEID, SLOT)
+    """Install the four units on the stand-in profile. A matching row is left as it is."""
+    current = store.get_record(GAMECD, KIND, SAMPLE_PROFILEID, SLOT)
     if current is not None and current.payload == PAYLOAD:
         return
-    if store.profile_by_id(PROFILEID) is None:
+    if store.profile_by_id(SAMPLE_PROFILEID) is None:
         LOGGER.warning("Stand-in profile moved; its loan units are not installed")
         return
-    store.put_record(GAMECD, KIND, PROFILEID, SLOT, "", PAYLOAD)
+    store.put_record(GAMECD, KIND, SAMPLE_PROFILEID, SLOT, "", PAYLOAD)

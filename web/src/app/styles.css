@@ -1,0 +1,80 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/atkinson-hyperlegible-next';
+@import '@fontsource-variable/atkinson-hyperlegible-mono';
+
+/* A handheld's system menu: cool plastic greys, firm frames, one DS-menu blue. */
+:root {
+  color-scheme: light dark;
+  --background: #e9ecf2;
+  --card: #ffffff;
+  --muted: #f0f2f7;
+  --foreground: #161a26;
+  --muted-foreground: #4c546a;
+  --frame: #b9c0d0;
+  --input: #767f96;
+  --primary: #2b50c8;
+  --primary-foreground: #ffffff;
+  --primary-text: #2547b8;
+  --destructive: #b4232c;
+  --destructive-foreground: #ffffff;
+  --ok: #17663a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #101218;
+    --card: #191d26;
+    --muted: #222735;
+    --foreground: #e8ebf3;
+    --muted-foreground: #a9b1c6;
+    --frame: #3a4256;
+    --input: #6b7590;
+    --primary: #8fa8ff;
+    --primary-foreground: #0d1533;
+    --primary-text: #a3b8ff;
+    --destructive: #ff8f8f;
+    --destructive-foreground: #2b0606;
+    --ok: #7bd49c;
+  }
+}
+
+@theme inline {
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-frame: var(--frame);
+  --color-input: var(--input);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-text: var(--primary-text);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-ok: var(--ok);
+  --font-sans: 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif;
+  --font-mono: 'Atkinson Hyperlegible Mono Variable', ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    min-width: 320px;
+  }
+  :focus-visible {
+    outline: 3px solid var(--primary-text);
+    outline-offset: 2px;
+  }
+  main:focus {
+    outline: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -262,6 +262,36 @@ class HandshakeTests(unittest.TestCase):
         self.assertEqual(replies[-1]["__cmd__"], "ka")
         self.assertIn("pi", [item["__cmd__"] for item in replies])
 
+    def test_addbuddy_after_the_profile_was_deleted_is_ignored(self) -> None:
+        with _presence(friend_games=_FRIENDS) as running:
+            _status, body = running.nas.handle(
+                "/ac", {"action": "login", "userid": "4", "gamecd": "YFEP"}
+            )
+            fields = parse_form(body)
+            with socket.create_connection(running.address, timeout=2) as sock:
+                sock.settimeout(2)
+                challenge = _read_message(sock)["challenge"]
+                response = generate_response(
+                    challenge, fields["challenge"], "CLIENTCHAL", fields["token"]
+                )
+                login = (
+                    "\\login\\\\challenge\\CLIENTCHAL\\authtoken\\"
+                    + fields["token"]
+                    + "\\response\\"
+                    + response
+                    + "\\profileid\\42\\gamename\\fireemblemds\\id\\1\\final\\"
+                )
+                sock.sendall(login.encode("ascii") + b"\\ka\\\\final\\")
+                _read_until(sock, "ka")
+                self.assertTrue(running.players.delete_profile("42"))
+                sock.sendall(
+                    b"\\addbuddy\\\\sesskey\\1\\newprofileid\\7\\reason\\\\final\\"
+                    b"\\ka\\\\final\\"
+                )
+                replies = _read_until(sock, "ka")
+            self.assertEqual([item["__cmd__"] for item in replies], ["ka"])
+            self.assertEqual(running.players.list_buddies("42"), [])
+
     def test_addbuddy_is_listed_on_the_next_login(self) -> None:
         with _presence(friend_games=_FRIENDS) as running:
             running.profiles.resolve("4", "YFEP", "42")

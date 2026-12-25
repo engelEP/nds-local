@@ -31,6 +31,10 @@ class SslProxy:
 
     _process: subprocess.Popen[str]
 
+    @property
+    def running(self) -> bool:
+        return self._process.poll() is None
+
     def stop(self) -> None:
         process = self._process
         if process.poll() is None:

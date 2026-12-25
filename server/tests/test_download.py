@@ -97,6 +97,24 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(shop_week(float(epoch)), 0)
         self.assertEqual(shop_week(float(epoch + 52 * week)), 0)
 
+    def test_shop_weeks_run_on_from_the_current_one(self) -> None:
+        root = Path(self._tmp.name)
+        (root / "weeks" / "07_Fingerwear_Fayre").mkdir(parents=True)
+        epoch, week = 1279267200, 7 * 24 * 60 * 60
+        now = epoch + 58 * week + 100.5
+        weeks = DragonQuest9Catalog(root, clock=lambda: now).shop_weeks()
+        self.assertEqual([item.index for item in weeks], [*range(6, 52), *range(6)])
+        self.assertEqual(weeks[0].name, "Week 6")
+        self.assertEqual(weeks[1].name, "Fingerwear Fayre")
+        self.assertEqual(weeks[0].starts_at, epoch + 58 * week)
+        catalog = DragonQuest9Catalog(root, clock=lambda: now)
+        self.assertEqual(catalog.shop_weeks(1, 2), weeks[1:3])
+        self.assertEqual(catalog.shop_weeks(50, 20), weeks[50:])
+        self.assertEqual(catalog.shop_weeks(52, 0), [])
+        for before, after in zip(weeks, weeks[1:]):
+            self.assertEqual(before.ends_at, after.starts_at)
+            self.assertEqual(after.ends_at - after.starts_at, week)
+
     def test_packaged_catalog_is_discovered_with_its_files(self) -> None:
         from server.games import load_games
 

@@ -19,6 +19,8 @@ name=nds-local
 docker build -f docker/Dockerfile -t "$image" .
 docker rm -f "$name" >/dev/null 2>&1 || true
 
+# The admin panel on 8080 has no login: publish it on 127.0.0.1 only, never on
+# the LAN address.
 set -- docker run --rm --name "$name" \
     -v nds-local-data:/var/lib/nds-local \
     -p 53:53/udp \
@@ -28,6 +30,7 @@ set -- docker run --rm --name "$name" \
     -p 29901:29901/tcp \
     -p 29920:29920/tcp \
     -p 27900:27900/udp \
+    -p 127.0.0.1:8080:8080/tcp \
     -e ANSWER_IP="$answer_ip"
 if [ -f .env ]; then
     set -- "$@" --env-file .env

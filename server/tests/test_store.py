@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from server import seed
 from server.config import ServerConfig
 from server.db.repository import PlayerStore
 from server.db.session import NoRevision, downgrade_database, to_database_url
@@ -239,6 +240,20 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("900000001", "".join(logs.output))
 
 
+class SeedTests(unittest.TestCase):
+    def test_the_sample_ids_are_those_of_the_seeded_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PlayerStore(Path(tmp) / "nds.sqlite")
+            try:
+                profile = store.profile_by_id(seed.SAMPLE_PROFILEID)
+                counts = store.counts()
+            finally:
+                store.close()
+        assert profile is not None
+        self.assertEqual(profile.userid, seed.SAMPLE_USERID)
+        self.assertEqual((counts.accounts, counts.profiles), (1, 1))
+
+
 class RecordTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -384,12 +399,14 @@ class RecordTests(unittest.TestCase):
         finally:
             stamped.close()
         assert revision is not None
-        self.assertEqual(revision[0], "0001_initial")
+        self.assertEqual(revision[0], "0002_admin")
 
     def test_down_removes_the_tables(self) -> None:
         path = Path(self._tmp.name) / "down.sqlite"
         store = PlayerStore(path)
         store.close()
+        downgrade_database(path)
+        self.assertEqual(_revision(path), "0001_initial")
         downgrade_database(path)
         connection = sqlite3.connect(path)
         try:
@@ -405,6 +422,7 @@ class RecordTests(unittest.TestCase):
         path = Path(self._tmp.name) / "retired.sqlite"
         store = PlayerStore(path)
         store.close()
+        downgrade_database(path)
         _stamp(path, "0002_fe11_loan_units")
         opened = PlayerStore(path)
         try:
@@ -412,10 +430,11 @@ class RecordTests(unittest.TestCase):
         finally:
             opened.close()
         self.assertIsNotNone(unit)
-        self.assertEqual(_revision(path), "0001_initial")
+        self.assertEqual(_revision(path), "0002_admin")
         held = Path(self._tmp.name) / "held.sqlite"
         held_store = PlayerStore(held)
         held_store.close()
+        downgrade_database(held)
         _stamp(held, "0002_fe11_loan_units")
         with self.assertRaises(NoRevision):
             downgrade_database(held)

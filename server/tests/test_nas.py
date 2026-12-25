@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import tempfile
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from server.db.repository import PlayerStore
 from server.services.account.nas import NasService
@@ -51,8 +49,7 @@ class NasTests(unittest.TestCase):
 
 class StampTests(unittest.TestCase):
     def test_stamp_is_utc(self) -> None:
-        with patch("server.services.forms.time.gmtime", return_value=time.gmtime(0)):
-            self.assertEqual(now_stamp(), "19700101000000")
+        self.assertEqual(now_stamp(0.0), "19700101000000")
 
 
 if __name__ == "__main__":

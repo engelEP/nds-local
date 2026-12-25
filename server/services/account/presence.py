@@ -274,7 +274,13 @@ class PresenceConnection:
     def _add_buddy(self, message: dict[str, str]) -> None:
         owner = self._owner
         friend = _buddy_id(message)
-        if not owner.isdecimal() or not friend.isdecimal() or friend == owner:
+        if (
+            not owner.isdecimal()
+            or not friend.isdecimal()
+            or friend == owner
+            # The panel can delete the profile while its console stays connected.
+            or self._players.profile_by_id(owner) is None
+        ):
             LOGGER.debug("Presence addbuddy ignored owner=%s friend=%s", owner, friend or "?")
             return
         accepted = self._players.add_buddy(owner, friend)

@@ -94,6 +94,10 @@ class ServerConfig(BaseModel):
     search_port: Port = 29901
     available_port: Port = 27900
     gamestats_port: Port = 29920
+    admin_host: str = "127.0.0.1"
+    """The admin panel has no login, so it listens on this computer only."""
+    admin_port: Port = 8080
+    web_dir: Path = Path("web/dist")
     answer_ip: str = "10.64.0.1"
     cert_file: Path = Path("certs/server.chain.crt")
     key_file: Path = Path("certs/server.key")
@@ -102,7 +106,7 @@ class ServerConfig(BaseModel):
     down: bool = False
     dns_suffixes: tuple[str, ...] = DEFAULT_SUFFIXES
 
-    @field_validator("bind_host", "answer_ip")
+    @field_validator("bind_host", "answer_ip", "admin_host")
     @classmethod
     def _check_ipv4(cls, value: str) -> str:
         try:
@@ -144,6 +148,13 @@ def parse_args(argv: list[str] | None = None) -> ServerConfig:
     add("--search-port", "search_port", type=int)
     add("--available-port", "available_port", type=int)
     add("--gamestats-port", "gamestats_port", type=int)
+    add(
+        "--admin-bind",
+        "admin_host",
+        metavar="BIND",
+        help="Local IPv4 address of the admin panel. It has no login.",
+    )
+    add("--admin-port", "admin_port", type=int)
     add(
         "--answer-ip",
         "answer_ip",
